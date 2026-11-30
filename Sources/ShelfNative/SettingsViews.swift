@@ -1,0 +1,437 @@
+import AppKit
+import Carbon.HIToolbox
+import ShelfCore
+import SwiftUI
+
+struct SettingsRootView: View {
+    @ObservedObject var store: ShelfStore
+    @ObservedObject var launchAtLogin: LaunchAtLoginSettings
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 0) {
+            VStack(spacing: 4) {
+                ForEach(SettingsSection.allCases) { section in
+                    let selected = section == store.settingsSection
+                    Button { store.settingsSection = section } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: section.symbol).frame(width: 16)
+                                .accessibilityHidden(true)
+                            Text(section.title).lineLimit(1)
+                        }
+                        .font(.system(size: 13, weight: selected ? .semibold : .regular))
+                        .foregroundStyle(.primary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 10)
+                        .frame(height: 34)
+                        .background(selected ? Color.accentColor.opacity(0.20) : .clear, in: RoundedRectangle(cornerRadius: 7))
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityAddTraits(selected ? .isSelected : [])
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 10)
+            .padding(.top, 16)
+            .frame(width: 152)
+            Rectangle().fill(store.theme.divider).frame(width: 1)
+            ScrollView {
+                Group {
+                    switch store.settingsSection {
+                    case .general: general
+                    case .appearance: appearance
+                    case .shortcuts: ShortcutSettingsView(store: store)
+                    case .about: about
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(24)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(store.theme.canvas.ignoresSafeArea())
+        .environment(\.colorScheme, store.theme.colorScheme)
+    }
+
+    private var general: some View {
+        VStack(alignment: .leading, spacing: 19) {
+            SettingsHeading("General", detail: "Control when Shelf opens, what it shows, and when it closes.")
+            SettingsGroup("Shelf behavior", theme: store.theme) {
+                launchAtLoginRow
+                Divider()
+                Toggle(isOn: $store.menuBarVisible) {
+                    SettingLabel("Show in menu bar", detail: store.canHideMenuBar
+                        ? "Keep Open Shelf, Settings, and Quit within reach."
+                        : "An active shortcut is required to hide the menu bar icon.")
+                }
+                .disabled(!store.canHideMenuBar)
+                Divider()
+                Toggle(isOn: $store.hideWhenEmpty) {
+                    SettingLabel("Hide when empty", detail: "Close after the last file is moved or removed. Clear All always closes Shelf.")
+                }
+                Divider()
+                Toggle(isOn: $store.showFilePreviews) {
+                    SettingLabel("File thumbnails", detail: "Show a preview of the front file when available. Turn off to use file icons.")
+                }
+            }
+            SettingsGroup("Finder gesture", theme: store.theme) {
+                Toggle(isOn: $store.shakeEnabled) {
+                    SettingLabel("Shake to open Shelf", detail: store.shakeEnabled && !store.shakeMonitoring
+                        ? "Mouse monitoring is unavailable. Use the menu bar or shortcut."
+                        : "While dragging files in Finder, move the pointer left and right.")
+                }
+                Divider()
+                Picker("Sensitivity", selection: $store.shakeSensitivity) {
+                    ForEach(ShakeSensitivity.allCases) { sensitivity in
+                        Text(sensitivity.title).tag(sensitivity)
+                    }
+                }
+                .disabled(!store.shakeEnabled)
+            }
+        }
+    }
+
+    private var launchAtLoginRow: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Toggle(isOn: Binding(get: { launchAtLogin.isEnabled }, set: { launchAtLogin.setEnabled($0) })) {
+                SettingLabel("Launch at Login", detail: launchAtLogin.detail)
+            }
+            .disabled(!launchAtLogin.canToggle)
+
+            if launchAtLogin.status == .requiresApproval {
+                HStack {
+                    Button("Open Login Items") { launchAtLogin.openLoginItems() }
+                    Button("Remove Login Item") { launchAtLogin.setEnabled(false) }
+                }
+            } else if launchAtLogin.errorMessage != nil {
+                Button("Open Login Items") { launchAtLogin.openLoginItems() }
+            }
+
+            if let error = launchAtLogin.errorMessage {
+                Text(error).font(.callout).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    private var appearance: some View {
+        VStack(alignment: .leading, spacing: 19) {
+            SettingsHeading("Appearance", detail: "Choose the color of Shelf, Settings, and onboarding.")
+            HStack(spacing: 12) {
+                ForEach(ShelfTheme.allCases, id: \.self) { theme in
+                    themeChoice(theme)
+                }
+            }
+        }
+    }
+
+    private func themeChoice(_ theme: ShelfTheme) -> some View {
+        let selected = theme == store.theme
+        return Button { store.theme = theme } label: {
+            VStack(alignment: .leading, spacing: 14) {
+                AppearancePreview(theme: theme)
+                    .frame(height: 155)
+                    .accessibilityHidden(true)
+                HStack {
+                    Label(theme.title, systemImage: theme == .dark ? "moon" : "sun.max")
+                        .font(.system(size: 13, weight: .semibold))
+                    Spacer()
+                    Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                        .foregroundStyle(selected ? Color.accentColor : .secondary)
+                        .accessibilityHidden(true)
+                }
+                .padding(.horizontal, 3)
+            }
+            .padding(10)
+            .frame(maxWidth: .infinity)
+            .background(store.theme.surface, in: RoundedRectangle(cornerRadius: 11))
+            .overlay { RoundedRectangle(cornerRadius: 11).strokeBorder(selected ? Color.accentColor : store.theme.divider, lineWidth: selected ? 1.5 : 1) }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    private var about: some View {
+        VStack(alignment: .leading, spacing: 19) {
+            HStack(spacing: 15) {
+                ShelfBrandMark()
+                    .frame(width: 46, height: 46)
+                    .frame(width: 68, height: 68)
+                    .background(store.theme.inset, in: RoundedRectangle(cornerRadius: 15))
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 5) {
+                    Text("Shelf").font(.system(size: 27, weight: .bold))
+                    Text(versionLabel).font(.callout).foregroundStyle(.secondary)
+                }
+            }
+            Text("Stage files temporarily while you move between Finder folders or other apps.")
+                .font(.system(size: 13)).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            SettingsGroup("Using Shelf", theme: store.theme) {
+                helpRow("Stage files", "Open Shelf from the menu bar or shortcut, then drop files or folders onto it.", symbol: "tray.and.arrow.down")
+                Divider()
+                helpRow("Move files", "Drag the center deck to move all files. Drag Move One to move the front file. Use Browse to choose which file is in front.", symbol: "arrow.up.right.square")
+                Divider()
+                helpRow("Clear the shelf", "Clear All drops every reference and closes the panel. Trash offers Undo for removed items. Your files stay in place when you clear or remove them.", symbol: "trash")
+            }
+            Text("Shelf keeps staged references for the current session. Preferences are saved on this Mac.")
+                .font(.callout).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private var versionLabel: String {
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
+        let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String
+        if let version, let build { return "Version \(version) (\(build))" }
+        return version.map { "Version \($0)" } ?? "Development build"
+    }
+
+    private func helpRow(_ title: String, _ detail: String, symbol: String) -> some View {
+        HStack(alignment: .top, spacing: 12) {
+            Image(systemName: symbol).foregroundStyle(Color.accentColor).frame(width: 19)
+                .accessibilityHidden(true)
+            SettingLabel(title, detail: detail)
+        }
+    }
+}
+
+enum SettingsSection: String, CaseIterable, Identifiable {
+    case general, appearance, shortcuts, about
+    var id: Self { self }
+    var title: String { rawValue.capitalized }
+    var symbol: String {
+        switch self {
+        case .general: "gearshape"
+        case .appearance: "circle.lefthalf.filled"
+        case .shortcuts: "keyboard"
+        case .about: "info.circle"
+        }
+    }
+}
+
+private struct SettingsHeading: View {
+    let title: String
+    let detail: String
+
+    init(_ title: String, detail: String) {
+        self.title = title
+        self.detail = detail
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(title).font(.system(size: 24, weight: .bold)).accessibilityAddTraits(.isHeader)
+            Text(detail).font(.system(size: 13)).foregroundStyle(.secondary)
+        }
+        .fixedSize(horizontal: false, vertical: true)
+    }
+}
+
+private struct SettingsGroup<Content: View>: View {
+    let title: String
+    let theme: ShelfTheme
+    @ViewBuilder let content: () -> Content
+
+    init(_ title: String, theme: ShelfTheme, @ViewBuilder content: @escaping () -> Content) {
+        self.title = title
+        self.theme = theme
+        self.content = content
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(title).font(.system(size: 12, weight: .semibold)).accessibilityAddTraits(.isHeader)
+            VStack(alignment: .leading, spacing: 11, content: content)
+                .toggleStyle(.switch)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(13)
+                .background(theme.surface, in: RoundedRectangle(cornerRadius: 10))
+                .overlay { RoundedRectangle(cornerRadius: 10).strokeBorder(theme.divider) }
+        }
+    }
+}
+
+private struct SettingLabel: View {
+    let title: String
+    let detail: String
+
+    init(_ title: String, detail: String) {
+        self.title = title
+        self.detail = detail
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(title).font(.system(size: 13, weight: .medium))
+            Text(detail).font(.system(size: 11)).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+private struct AppearancePreview: View {
+    let theme: ShelfTheme
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Shelf").font(.system(size: 9, weight: .semibold))
+                    Text("3 files").font(.system(size: 7)).foregroundStyle(.secondary)
+                }
+                Spacer()
+                Image(systemName: "square.stack").font(.system(size: 9))
+            }
+            .padding(.horizontal, 9).frame(height: 27)
+            divider
+            ZStack {
+                RoundedRectangle(cornerRadius: 5).fill(theme.inset).strokeBorderOverlay(theme.divider, radius: 5)
+                    .frame(width: 47, height: 62).rotationEffect(.degrees(-10)).offset(x: -14, y: -3)
+                RoundedRectangle(cornerRadius: 5).fill(theme.inset).strokeBorderOverlay(theme.divider, radius: 5)
+                    .frame(width: 47, height: 62).rotationEffect(.degrees(10)).offset(x: 14, y: -1)
+                VStack(alignment: .leading, spacing: 3) {
+                    Image(systemName: "photo")
+                        .font(.system(size: 16)).foregroundStyle(Color.accentColor)
+                        .frame(width: 37, height: 34)
+                        .background(theme.inset, in: RoundedRectangle(cornerRadius: 3))
+                    Text("Photo.png").font(.system(size: 6, weight: .semibold))
+                }
+                .frame(width: 47, height: 62)
+                .background(theme.surface, in: RoundedRectangle(cornerRadius: 5))
+                .strokeBorderOverlay(theme.divider, radius: 5)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            divider
+            HStack {
+                Text("Clear All").foregroundStyle(.secondary)
+                Spacer()
+                Text("Move One").fontWeight(.semibold).foregroundStyle(Color.accentColor)
+            }
+            .font(.system(size: 7)).padding(.horizontal, 9).frame(height: 23)
+        }
+        .frame(width: 125, height: 132)
+        .background(theme.canvas, in: RoundedRectangle(cornerRadius: 8))
+        .strokeBorderOverlay(theme.divider, radius: 8)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(theme.inset, in: RoundedRectangle(cornerRadius: 8))
+        .environment(\.colorScheme, theme.colorScheme)
+    }
+
+    private var divider: some View {
+        Rectangle().fill(theme.divider).frame(height: 1).padding(.horizontal, 8)
+    }
+}
+
+private extension View {
+    func strokeBorderOverlay(_ color: Color, radius: CGFloat) -> some View {
+        overlay { RoundedRectangle(cornerRadius: radius).strokeBorder(color).allowsHitTesting(false) }
+    }
+}
+
+private struct ShortcutSettingsView: View {
+    @ObservedObject var store: ShelfStore
+    @State private var recording = false
+    @State private var error: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 19) {
+            SettingsHeading("Shortcuts", detail: "Open or hide Shelf from any app using a global shortcut.")
+            SettingsGroup("Open Shelf", theme: store.theme) {
+                Toggle(isOn: $store.hotkeyEnabled) {
+                    SettingLabel("Enable global shortcut", detail: "The menu bar remains available if this is turned off.")
+                }
+                Divider()
+                HStack(spacing: 8) {
+                    Text("Shortcut").font(.system(size: 13, weight: .medium))
+                    Spacer()
+                    if recording {
+                        Text("Press shortcut…")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(Color.accentColor)
+                            .background { ShortcutCapture(onKey: capture) }
+                        Button("Cancel") { stopRecording() }
+                    } else {
+                        Text(store.shortcut.displayName).font(.system(.body, design: .monospaced))
+                            .padding(.horizontal, 8).padding(.vertical, 4)
+                            .background(store.theme.inset, in: RoundedRectangle(cornerRadius: 5))
+                        Button("Change") {
+                            error = nil
+                            store.isRecordingShortcut = true
+                            recording = true
+                        }
+                        .disabled(!store.hotkeyEnabled)
+                    }
+                }
+                HStack(alignment: .firstTextBaseline) {
+                    Text(error ?? statusText)
+                        .font(.system(size: 11)).foregroundStyle(error == nil ? Color.secondary : Color.red)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer()
+                    Button("Reset") { setShortcut(.standard) }
+                        .disabled(!store.hotkeyEnabled || recording || (store.shortcut == .standard && store.canHideMenuBar))
+                }
+            }
+        }
+        .onDisappear { stopRecording() }
+        .onChange(of: store.hotkeyEnabled) { _, enabled in
+            if !enabled { stopRecording() }
+        }
+    }
+
+    private var statusText: String {
+        if recording { return "Include Command, Control, or Option. Press Escape to cancel." }
+        if store.hotkeyEnabled && !store.canHideMenuBar { return "This shortcut is unavailable. Choose another or open Shelf from the menu bar." }
+        return "Default: \(ShelfShortcut.standard.displayName)"
+    }
+
+    private func capture(_ event: NSEvent) {
+        if event.keyCode == UInt16(kVK_Escape) { stopRecording(); return }
+        guard !event.isARepeat else { return }
+        guard let candidate = ShelfShortcut(event: event) else {
+            error = "Press a printable key with Command, Control, or Option."
+            return
+        }
+        setShortcut(candidate)
+    }
+
+    private func setShortcut(_ candidate: ShelfShortcut) {
+        if store.replaceShortcut(with: candidate) { stopRecording() }
+        else { error = "\(candidate.displayName) is unavailable. The previous shortcut is still saved." }
+    }
+
+    private func stopRecording() {
+        store.isRecordingShortcut = false
+        recording = false
+        error = nil
+    }
+}
+
+private struct ShortcutCapture: NSViewRepresentable {
+    let onKey: (NSEvent) -> Void
+
+    func makeNSView(context: Context) -> ShortcutCaptureView { ShortcutCaptureView() }
+    func updateNSView(_ view: ShortcutCaptureView, context: Context) { view.onKey = onKey }
+}
+
+private final class ShortcutCaptureView: NSView {
+    var onKey: ((NSEvent) -> Void)?
+    override var acceptsFirstResponder: Bool { true }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.window?.makeFirstResponder(self)
+        }
+    }
+
+    override func keyDown(with event: NSEvent) { onKey?(event) }
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        guard window?.firstResponder === self else { return super.performKeyEquivalent(with: event) }
+        onKey?(event)
+        return true
+    }
+}

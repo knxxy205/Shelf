@@ -1,0 +1,3 @@
+import ShelfNative
+
+ShelfNative.run()

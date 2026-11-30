@@ -32,3 +32,17 @@ The preview is ad hoc signed and has yet to be notarized by Apple, so macOS Gate
 ## Make it yours
 
 Open **Settings** from the panel or menu bar to switch between Light and Dark, change the global shortcut, or configure file previews and auto-hide. You can also try the experimental shake gesture while dragging files in Finder.
+
+In the current source build, enable **Settings → General → Launch at Login** to start Shelf in the menu bar when you sign in to your Mac. It starts off by default. If macOS asks for approval, use **Open Login Items** in Shelf. This feature is not included in the existing v0.1.0 download.
+
+## Build from source
+
+On a Mac with Swift 6 and the macOS SDK installed through Xcode or Command Line Tools, run from the repository root:
+
+```bash
+scripts/build-app.sh release
+swift run -c release ShelfCoreChecks
+swift run -c release ShelfNativeChecks
+```
+
+Open the `Shelf.app` path printed by the build script. For an Intel and Apple Silicon disk image, use `scripts/build-dmg.sh`. By default, build outputs are ad hoc signed for local testing.
