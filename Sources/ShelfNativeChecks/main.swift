@@ -5,6 +5,7 @@ import ShelfNative
 struct ShelfNativeChecks {
     @MainActor
     static func main() async throws {
+        try checkFinderDragRouting()
         try checkLaunchAtLogin()
         let files = FileManager.default
         let directory = files.temporaryDirectory.appending(path: "shelf-native-checks-\(UUID())", directoryHint: .isDirectory)
@@ -185,6 +186,56 @@ struct ShelfNativeChecks {
 
     private enum CheckFailure: Error {
         case failed(String)
+    }
+
+    @MainActor
+    private static func checkFinderDragRouting() throws {
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let file = NSURL(fileURLWithPath: "/tmp/shelf-routing-fixture")
+        let recipient = try require(NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.dock").first,
+                                    "running non-Finder GUI process for the event recipient")
+        for pressed in [true, false] {
+            for attempt in 0..<10 {
+                var summons = 0
+                var finderActive = false
+                let monitor = ShakeMonitor(pasteboard: board, finderIsFrontmost: { finderActive }) {
+                    summons += 1
+                    return true
+                }
+                let start = ProcessInfo.processInfo.systemUptime - 0.8
+                func event(_ type: CGEventType, after delay: Double) throws -> NSEvent {
+                    let cg = try require(CGEvent(mouseEventSource: nil, mouseType: type,
+                                                 mouseCursorPosition: .zero, mouseButton: .left), "mouse event")
+                    cg.timestamp = UInt64((start + delay) * 1e9)
+                    cg.setIntegerValueField(.eventTargetUnixProcessID, value: Int64(recipient.processIdentifier))
+                    return try require(NSEvent(cgEvent: cg), "native mouse event")
+                }
+                func motion(after delay: Double) {
+                    for (index, x) in [0.0, 24, 0, 24].enumerated() {
+                        monitor.sample(at: start + delay + Double(index) * 0.25,
+                                       point: NSPoint(x: x, y: 10), leftButtonDown: pressed)
+                    }
+                }
+                monitor.handleGlobalEvent(try event(.leftMouseDown, after: 0))
+                board.clearContents()
+                try check(board.writeObjects([file]), "write fixture URL")
+                motion(after: 0.01)
+                try check(summons == 0, "a non-Finder gesture is ignored")
+                finderActive = true
+                monitor.handleGlobalEvent(try event(.mouseMoved, after: 0.05))
+                monitor.handleGlobalEvent(try event(attempt.isMultiple(of: 2) ? .leftMouseDown : .leftMouseDragged, after: 0.1))
+                motion(after: 0.11)
+                try check(summons == 0, "stale file generation does not qualify the new gesture")
+                board.clearContents()
+                try check(board.writeObjects([file]), "publish new drag generation")
+                motion(after: 1.0)
+                motion(after: 2.0)
+                try check(summons == 1, "a Finder drag routed elsewhere opens once for button state \(pressed)")
+                monitor.handleGlobalEvent(try event(.leftMouseUp, after: 0.79))
+            }
+        }
+        print("PASS: 20 native Finder routing replays with a non-Finder event recipient, slow reversals and both button states")
     }
 
     private static func check(_ condition: @autoclosure () throws -> Bool, _ message: String) throws {

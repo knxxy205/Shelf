@@ -11,7 +11,8 @@ enum ShelfCoreChecks {
         checkPanelPlacement()
         checkShakeClassification()
         checkShakeDragGate()
-        print("ShelfCoreChecks: 7 checks passed")
+        checkNativeShakeEventOrdering()
+        print("ShelfCoreChecks: 8 checks passed")
     }
 
     static func checkAddAndDeduplicate() {
@@ -82,46 +83,168 @@ enum ShelfCoreChecks {
     }
 
     static func checkShakeDragGate() {
-        var gate = ShakeDragGate()
         let horizontal = [0, 4, 8, 12, 16, 20, 16, 12, 8, 4, 0, 4, 8, 12, 16, 20, 16, 12, 8, 4, 0]
 
-        func trace(at start: Double, changeCount: Int, hasFiles: Bool = true, leftButtonDown: Bool = true, vertical: Bool = false) -> Int {
+        func summonCount(_ gate: inout ShakeDragGate, from start: Double, count: Int,
+                         files: Bool = true, pressed: Bool = true, vertical: Bool = false) -> Int {
             horizontal.enumerated().filter { step, offset in
                 gate.mouseDragged(
                     ShakeSample(timestamp: start + Double(step) * 0.016,
                                 x: vertical ? 5 : Double(offset), y: vertical ? Double(offset) : 5),
-                    changeCount: changeCount, hasFileType: hasFiles, leftButtonDown: leftButtonDown
+                    changeCount: count, hasFileType: files, leftButtonDown: pressed
                 )
             }.count
         }
 
-        expect(trace(at: 1, changeCount: 8) == 0, "motion without a new mouse-down is ignored")
+        var gate = ShakeDragGate()
+        expect(summonCount(&gate, from: 1, count: 8) == 0, "motion without a candidate is ignored")
         gate.mouseDown(changeCount: 8, timestamp: 2)
-        expect(trace(at: 2.05, changeCount: 8) == 0, "stale file pasteboard is ignored")
-        expect(trace(at: 2.5, changeCount: 9, hasFiles: false) == 0, "fresh text-only drag is ignored")
-        expect(trace(at: 3, changeCount: 10, vertical: true) == 0, "vertical file drag is ignored")
-        expect(trace(at: 3.6, changeCount: 10) == 1, "smooth horizontal Finder trace opens Shelf once")
-        expect(trace(at: 5, changeCount: 10) == 0, "same held drag never summons twice")
-        gate.mouseDown(changeCount: 10, timestamp: 6)
-        expect(trace(at: 6.1, changeCount: 11, leftButtonDown: false) == 0, "released button clears pending gesture")
-        expect(trace(at: 6.8, changeCount: 11) == 0, "old candidate cannot recover without a new click")
-        gate.mouseDown(changeCount: 11, timestamp: 7)
-        expect(trace(at: 7.1, changeCount: 12) == 1, "new held file drag can summon again")
-        gate.mouseDown(changeCount: 12, timestamp: 9)
-        expect(trace(at: 40, changeCount: 13) == 0, "old clicks expire")
+        expect(summonCount(&gate, from: 2.05, count: 8) == 0, "stale file pasteboard is ignored")
+        expect(summonCount(&gate, from: 2.5, count: 9, files: false) == 0, "fresh text-only drag is ignored")
+        expect(summonCount(&gate, from: 3, count: 10, vertical: true) == 0, "vertical file drag is ignored")
+        expect(summonCount(&gate, from: 3.6, count: 10) == 1, "smooth horizontal Finder trace opens Shelf once")
+        expect(summonCount(&gate, from: 5, count: 10) == 0, "same held drag never summons twice")
+        gate.mouseUp(timestamp: 5.5)
 
-        func lightShake(sensitivity: ShakeSensitivity, xPositions: [Double]) -> Bool {
+        // Three Finger Drag and trackpad drags do not set the physical button bit.
+        var trackpad = ShakeDragGate()
+        trackpad.mouseDown(changeCount: 30, timestamp: 10)
+        expect(summonCount(&trackpad, from: 10.1, count: 31, pressed: false) == 1,
+               "a missing physical button bit still qualifies a fresh file drag")
+        trackpad.mouseUp(timestamp: 10.5)
+
+        var second = ShakeDragGate()
+        second.mouseDown(changeCount: 40, timestamp: 12)
+        expect(summonCount(&second, from: 12.1, count: 41) == 1, "a later drag can summon again")
+        second.mouseUp(timestamp: 12.5)
+        expect(summonCount(&second, from: 13, count: 42) == 0, "release ends the candidate")
+
+        var plainClick = ShakeDragGate()
+        plainClick.mouseDown(changeCount: 50, timestamp: 20)
+        expect(plainClick.prepareSample(at: 20.5, leftButtonDown: false) == .active,
+               "sampling waits for a drag to publish")
+        expect(plainClick.prepareSample(at: 23.1, leftButtonDown: false) == .inputEnded,
+               "a plain click stops after the start grace")
+        expect(summonCount(&plainClick, from: 23.2, count: 51, pressed: false) == 0,
+               "no motion after the candidate ended")
+
+        var expiry = ShakeDragGate()
+        expiry.mouseDown(changeCount: 60, timestamp: 30)
+        expect(expiry.prepareSample(at: 30.2, leftButtonDown: true) == .active, "held drag samples")
+        expect(expiry.prepareSample(at: 61.2, leftButtonDown: true) == .timedOut, "held gesture has a bounded lifetime")
+        expect(!expiry.nativeDrag(timestamp: 92, observedAt: 92) { 61 }, "an expired candidate cannot rearm")
+
+        var idle = ShakeDragGate()
+        expect(idle.idleMove(timestamp: 100, observedAt: 100.01) { (70, false, 100.02) } == .checkpointed,
+               "idle pointer records a baseline")
+        expect(idle.idleMove(timestamp: 100.2, observedAt: 100.21) { (71, true, 100.22) } == .fileDragStarted,
+               "a new file generation while idle starts a candidate")
+        expect(summonCount(&idle, from: 100.3, count: 71, pressed: false) == 1, "idle-started candidate can summon")
+        idle.mouseUp(timestamp: 100.8)
+
+        var textIdle = ShakeDragGate()
+        _ = textIdle.idleMove(timestamp: 110, observedAt: 110.01) { (80, false, 110.02) }
+        expect(textIdle.idleMove(timestamp: 110.2, observedAt: 110.21) { (81, false, 110.22) } == .checkpointed,
+               "a new text generation does not start a candidate")
+
+        var late = ShakeDragGate()
+        _ = late.idleMove(timestamp: 120, observedAt: 120.01) { (90, false, 120.02) }
+        late.mouseDown(timestamp: 120.2, observedAt: 120.21) { 91 }
+        expect(summonCount(&late, from: 120.3, count: 91, pressed: false) == 1,
+               "an earlier idle snapshot recovers a down that arrived after the drag")
+        late.mouseUp(timestamp: 120.8)
+
+        var delayed = ShakeDragGate()
+        expect(!delayed.mouseDown(timestamp: 130, observedAt: 132) { 100 }, "a very late callback is rejected")
+
+        func lightShake(sensitivity: ShakeSensitivity, step: Double, xPositions: [Double]) -> Bool {
             var gate = ShakeDragGate(sensitivity: sensitivity)
-            gate.mouseDown(changeCount: 20, timestamp: 50)
+            gate.mouseDown(changeCount: 200, timestamp: 140)
             return xPositions.enumerated().contains { index, x in
-                gate.mouseDragged(ShakeSample(timestamp: 50.1 + Double(index) * 0.08, x: x, y: 0),
-                                  changeCount: 21, hasFileType: true, leftButtonDown: true)
+                gate.mouseDragged(ShakeSample(timestamp: 140.1 + Double(index) * step, x: x, y: 0),
+                                  changeCount: 201, hasFileType: true, leftButtonDown: true)
             }
         }
-        expect(lightShake(sensitivity: .medium, xPositions: [0, 12, 0, 12]), "medium permits two short reversals")
-        expect(!lightShake(sensitivity: .medium, xPositions: [0, 9, 0, 9, 0]), "medium filters very small reversals")
-        expect(lightShake(sensitivity: .high, xPositions: [0, 9, 0, 9]), "high permits shorter trackpad motion")
-        expect(!lightShake(sensitivity: .high, xPositions: [0, 4, 8, 12, 16, 20, 24]), "high still ignores a straight drag")
+        expect(lightShake(sensitivity: .medium, step: 0.08, xPositions: [0, 12, 0, 12]), "medium permits two short reversals")
+        expect(!lightShake(sensitivity: .medium, step: 0.08, xPositions: [0, 9, 0, 9, 0]), "medium filters very small reversals")
+        expect(lightShake(sensitivity: .high, step: 0.08, xPositions: [0, 9, 0, 9]), "high permits shorter motion")
+        expect(lightShake(sensitivity: .high, step: 0.25, xPositions: [0, 30, 0, 30]), "high permits slow trackpad reversals")
+        expect(lightShake(sensitivity: .medium, step: 0.25, xPositions: [0, 30, 0, 30]), "medium permits slow reversals")
+        expect(!lightShake(sensitivity: .high, step: 0.08, xPositions: [0, 4, 8, 12, 16, 20, 24]), "high still ignores a straight drag")
+    }
+
+    static func checkNativeShakeEventOrdering() {
+        let positions = [0.0, 12.0, 0.0, 12.0]
+
+        func trace(_ gate: inout ShakeDragGate, from start: Double, count: Int,
+                   pressed: Bool = true, dragEvents: Bool = false) -> [Bool] {
+            positions.enumerated().map { index, x in
+                let time = start + Double(index) * 0.08
+                if dragEvents {
+                    gate.nativeDrag(timestamp: time - 0.01, observedAt: time) { count }
+                }
+                return gate.mouseDragged(ShakeSample(timestamp: time, x: x, y: 0),
+                                         changeCount: count, hasFileType: true, leftButtonDown: pressed)
+            }
+        }
+
+        let shake = [false, false, false, true]
+        let ignored = [false, false, false, false]
+
+        var gate = ShakeDragGate()
+        expect(gate.nativeDrag(timestamp: 1, observedAt: 1.01) { 10 }, "fresh Finder drag event arms without a down")
+        expect(trace(&gate, from: 1.02, count: 10, pressed: false, dragEvents: true) == ignored,
+               "the first generation is ambiguous when the down was missed")
+        expect(trace(&gate, from: 1.4, count: 11, pressed: false, dragEvents: true) == shake,
+               "a new generation plus drag events bridges the missing button bit")
+        expect(trace(&gate, from: 1.8, count: 12, pressed: false, dragEvents: true) == ignored,
+               "a consumed candidate cannot reopen with a new generation")
+        expect(gate.mouseUp(timestamp: 2.2), "release closes the consumed candidate")
+        expect(!gate.nativeDrag(timestamp: 2.1, observedAt: 2.23) { 12 }, "a callback queued before release cannot rearm")
+
+        var late = ShakeDragGate()
+        _ = late.idleMove(timestamp: 3, observedAt: 3.01) { (12, false, 3.02) }
+        late.mouseDown(timestamp: 3.08, observedAt: 3.15) { 13 }
+        expect(trace(&late, from: 3.16, count: 13, pressed: false) == shake,
+               "an earlier idle snapshot recovers a down that arrived after the drag")
+        late.mouseUp(timestamp: 3.8)
+
+        var ambiguous = ShakeDragGate()
+        _ = ambiguous.idleMove(timestamp: 5.1, observedAt: 5.19) { (14, false, 5.25) }
+        ambiguous.nativeDrag(timestamp: 5.2, observedAt: 5.26) { 15 }
+        expect(trace(&ambiguous, from: 5.28, count: 15, pressed: false, dragEvents: true) == ignored,
+               "an idle snapshot taken after the gesture started is not an earlier baseline")
+
+        var expired = ShakeDragGate()
+        _ = expired.idleMove(timestamp: 6, observedAt: 6.01) { (15, false, 6.02) }
+        expired.nativeDrag(timestamp: 6.8, observedAt: 6.81) { 16 }
+        expect(trace(&expired, from: 6.82, count: 16, pressed: false, dragEvents: true) == ignored,
+               "an expired idle snapshot cannot qualify the first generation")
+
+        var mixed = ShakeDragGate()
+        mixed.mouseDown(changeCount: 20, timestamp: 10)
+        for (index, x) in positions.enumerated() {
+            let time = 10.1 + Double(index) * 0.08
+            expect(!mixed.mouseDragged(ShakeSample(timestamp: time, x: x, y: 0),
+                                       changeCount: index < 2 ? 21 : 22, hasFileType: index != 1,
+                                       leftButtonDown: true),
+                   "motion cannot accumulate across an unsupported type or generation change")
+        }
+
+        var held = ShakeDragGate()
+        held.mouseDown(changeCount: 30, timestamp: 20)
+        expect(trace(&held, from: 20.1, count: 31, pressed: false) == shake, "a held trackpad drag can summon")
+        held.updateSensitivity(.high)
+        expect(!held.nativeDrag(timestamp: 20.9, observedAt: 20.91) { 32 }, "sensitivity change does not rearm the drag")
+
+        var probe = ShakeDragGate()
+        probe.mouseDown(changeCount: 40, timestamp: 30)
+        expect(!probe.isFreshGeneration(40) && probe.isFreshGeneration(41), "only a fresh generation is probed for file types")
+        expect(!probe.mouseDragged(ShakeSample(timestamp: 30.1, x: 12, y: 0),
+                                   changeCount: 41, hasFileType: false, leftButtonDown: true),
+               "a generation without a declared file URL cannot seed the motion trace")
+        expect(trace(&probe, from: 30.2, count: 41) == shake,
+               "a file URL published later in the same generation can qualify new motion")
     }
 
     private static func entry(_ path: String, name: String? = nil) -> ShelfEntry {

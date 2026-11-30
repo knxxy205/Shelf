@@ -85,25 +85,26 @@ public struct ShelfPanelView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
             .overlay { PanelMoveSurface(onDragStart: onDragStart).accessibilityHidden(true) }
-            Button { showingBrowser = true } label: {
-                headerIcon("square.stack.3d.up")
+            .help("Drag this title to move Shelf")
+            if !store.entries.isEmpty {
+                Button { showingBrowser = true } label: {
+                    headerIcon("list.bullet")
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Browse Shelf")
+                .help("Choose a file from the shelf")
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Browse Shelf")
-            .help("Browse Shelf")
 
-            Button {
-                if let entry = store.frontEntry { store.remove(entry.id) }
-            } label: {
-                headerIcon(trashTargeted ? "trash.fill" : "trash")
-                    .opacity(store.frontEntry == nil ? 0.45 : 1)
-                    .background(trashTargeted ? Color.accentColor.opacity(0.23) : .clear, in: RoundedRectangle(cornerRadius: 6))
+            if let front = store.frontEntry {
+                Button { store.remove(front.id) } label: {
+                    headerIcon(trashTargeted ? "trash.fill" : "trash")
+                        .background(trashTargeted ? Color.accentColor.opacity(0.23) : .clear, in: RoundedRectangle(cornerRadius: 6))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Remove \(front.displayName) from Shelf")
+                .help("Remove the front item from Shelf. Its original stays in Finder.")
+                .overlay { ShelfTrashTarget(store: store, isTargeted: $trashTargeted).accessibilityHidden(true) }
             }
-            .buttonStyle(.plain)
-            .disabled(store.frontEntry == nil)
-            .accessibilityLabel("Remove front item from Shelf")
-            .help("Remove the front item, or drop Shelf cards here")
-            .overlay { ShelfTrashTarget(store: store, isTargeted: $trashTargeted).accessibilityHidden(true) }
 
             Button(action: onOpenSettings) {
                 headerIcon("gearshape")
@@ -134,51 +135,57 @@ public struct ShelfPanelView: View {
     }
 
     private var countLabel: String {
-        guard !store.entries.isEmpty else { return "Ready when you are" }
-        let bytes = store.entries.compactMap(\.byteCount).reduce(Int64(0)) { total, size in
+        guard !store.entries.isEmpty else { return "Empty shelf" }
+        let count = store.entries.count
+        let label = "\(count) \(count == 1 ? "item" : "items")"
+        let sizes = store.entries.compactMap(\.byteCount)
+        guard sizes.count == count, !store.entries.contains(where: \.isDirectory) else { return label }
+        let bytes = sizes.reduce(Int64(0)) { total, size in
             let (sum, overflow) = total.addingReportingOverflow(max(0, size))
             return overflow ? Int64.max : sum
         }
         let size = ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
-        return "\(store.entries.count) file\(store.entries.count == 1 ? "" : "s") · \(size)"
+        return "\(label) · \(size)"
     }
 
     private var emptyHint: String {
-        if store.shakeMonitoring { return "Shake while dragging from Finder" }
-        return store.canHideMenuBar ? "Press \(store.shortcut.displayName) to open Shelf" : "Open Shelf from the menu bar"
+        if store.shakeMonitoring { return "Shake a file in Finder to open Shelf" }
+        return store.canHideMenuBar ? "Open Shelf with \(store.shortcut.displayName)" : "Open Shelf from the menu bar"
     }
 
     private var emptyState: some View {
-        VStack(spacing: 0) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 9)
-                    .fill(theme.inset)
-                    .overlay {
-                        let target = RoundedRectangle(cornerRadius: 9)
-                        target.strokeBorder(border)
-                        target.fill(Color.accentColor.opacity(0.10))
-                            .overlay { target.strokeBorder(Color.accentColor.opacity(0.85)) }
-                            .opacity(store.isDropTargeted ? 1 : 0)
-                            .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: store.isDropTargeted)
-                    }
-                VStack(spacing: 11) {
-                    Image(systemName: store.isDropTargeted ? "tray.and.arrow.down.fill" : "tray")
-                        .font(.system(size: 31, weight: .regular))
-                        .foregroundStyle(store.isDropTargeted ? Color.accentColor : secondary)
-                        .frame(height: 40)
-                    Text(store.isDropTargeted ? "Release to add files" : "Drop files here")
-                        .font(.system(size: 13, weight: .medium)).foregroundStyle(store.isDropTargeted ? Color.accentColor : foreground)
-                    Text(store.isDropTargeted ? "Add them to your shelf" : emptyHint)
-                        .font(.system(size: 10)).foregroundStyle(secondary)
-                }
-                .multilineTextAlignment(.center)
-                .padding(.horizontal, 10)
+        VStack(spacing: 10) {
+            VStack(spacing: 8) {
+                Image(systemName: store.isDropTargeted ? "tray.and.arrow.down.fill" : "tray.and.arrow.down")
+                    .font(.system(size: 28, weight: .medium))
+                    .foregroundStyle(Color.accentColor)
+                    .frame(width: 56, height: 52)
+                    .background(Color.accentColor.opacity(0.10), in: RoundedRectangle(cornerRadius: 14))
+                    .padding(.bottom, 5)
+                    .accessibilityHidden(true)
+                Text(store.isDropTargeted ? "Release to add to Shelf" : "Drop files here")
+                    .font(.system(size: 15, weight: .semibold))
+                Text("Files and folders stay in place until you move them out.")
+                    .font(.system(size: 11)).foregroundStyle(secondary)
+                    .frame(maxWidth: 180)
             }
-            .padding(.horizontal, 14)
-            .padding(.top, 14)
-            .frame(height: 252)
-            Spacer(minLength: 0)
+            .multilineTextAlignment(.center)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(theme.inset, in: RoundedRectangle(cornerRadius: 10))
+            .overlay {
+                RoundedRectangle(cornerRadius: 10)
+                    .strokeBorder(store.isDropTargeted ? Color.accentColor : border,
+                                  style: StrokeStyle(lineWidth: store.isDropTargeted ? 1.5 : 1, dash: store.isDropTargeted ? [] : [4, 3]))
+                    .allowsHitTesting(false)
+            }
+            if !store.isUndoAvailable {
+                Text(emptyHint).font(.system(size: 10)).foregroundStyle(secondary)
+                    .multilineTextAlignment(.center)
+            }
         }
+        .padding(.horizontal, 14)
+        .padding(.top, 14)
+        .padding(.bottom, store.isUndoAvailable ? 54 : 13)
     }
 
     private var filledState: some View {
@@ -188,7 +195,7 @@ public struct ShelfPanelView: View {
                 if store.isUndoAvailable {
                     undoToast.padding(.horizontal, 14)
                 } else {
-                    Label(store.entries.count == 1 ? "Drag to move file" : "Drag to move all \(store.entries.count) files", systemImage: "arrow.up.right")
+                    Label(store.entries.count == 1 ? "Drag the card to move it" : "Drag the stack to move all \(store.entries.count)", systemImage: "hand.draw")
                         .font(.system(size: 10, weight: .medium))
                         .foregroundStyle(secondary)
                         .frame(height: 32)
@@ -210,16 +217,17 @@ public struct ShelfPanelView: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityHint("Remove every reference and close Shelf")
+                .help("Empty Shelf and close it. Your files stay in Finder.")
                 Spacer()
                 if let front = store.frontEntry {
-                    Label("Move One", systemImage: "arrow.up.right.square")
+                    Label("Drag One Out", systemImage: "arrow.up.right.square")
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(foreground)
                         .padding(.horizontal, 10).frame(height: 30)
-                        .background(theme.surface, in: RoundedRectangle(cornerRadius: 7))
-                        .overlay { RoundedRectangle(cornerRadius: 7).strokeBorder(border).allowsHitTesting(false) }
+                        .background(Color.accentColor.opacity(0.14), in: RoundedRectangle(cornerRadius: 7))
+                        .overlay { RoundedRectangle(cornerRadius: 7).strokeBorder(Color.accentColor.opacity(0.42)).allowsHitTesting(false) }
                         .overlay { OutboundDragSurface(selection: .front, store: store, onClick: openBrowser) }
-                        .accessibilityLabel("Move One: \(front.displayName)")
+                        .accessibilityLabel("Drag one out, \(front.displayName)")
                         .accessibilityHint("Drag to move this file. Activate to choose a different file.")
                         .accessibilityAddTraits(.isButton)
                         .accessibilityAction { openBrowser() }
@@ -382,10 +390,15 @@ private struct ShelfBrowserView: View {
                                     Image(nsImage: entry.fileTypeIcon).resizable().frame(width: 30, height: 30)
                                         .accessibilityHidden(true)
                                     VStack(alignment: .leading, spacing: 3) {
-                                        Text(entry.displayName).lineLimit(1)
-                                        Text(entry.url.path).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                                        Text(entry.displayName).lineLimit(1).truncationMode(.middle)
+                                        Text(entry.url.deletingLastPathComponent().path).font(.caption).foregroundStyle(.secondary)
+                                            .lineLimit(1).truncationMode(.middle)
                                     }
                                     Spacer(minLength: 0)
+                                    if entry.id == store.frontEntry?.id {
+                                        Image(systemName: "checkmark.circle.fill").foregroundStyle(Color.accentColor)
+                                            .accessibilityLabel("Front card")
+                                    }
                                 }
                                 .contentShape(Rectangle())
                             }

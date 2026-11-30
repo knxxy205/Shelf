@@ -18,8 +18,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
     private var hotKey: HotKeyRegistration?
     private var nextHotKeyID: UInt32 = 0
     private lazy var shakeMonitor = ShakeMonitor { [weak self] in
-        guard let self, self.shelfPanel?.isVisible != true else { return }
+        guard let self else { return false }
         self.showPanel(nearPointer: true)
+        return self.shelfPanel?.isVisible == true
     }
 
     public func applicationDidFinishLaunching(_ notification: Notification) {
@@ -162,6 +163,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
             shelfPanel.setFrameOrigin(NSPoint(x: point.x, y: point.y))
         }
         shelfPanel.orderFrontRegardless()
+        shakeMonitor.panelDidShow()
         store.showDidOccur()
     }
 

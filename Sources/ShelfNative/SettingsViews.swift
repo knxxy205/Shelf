@@ -78,7 +78,7 @@ struct SettingsRootView: View {
                 Toggle(isOn: $store.shakeEnabled) {
                     SettingLabel("Shake to open Shelf", detail: store.shakeEnabled && !store.shakeMonitoring
                         ? "Mouse monitoring is unavailable. Use the menu bar or shortcut."
-                        : "While dragging files in Finder, move the pointer left and right.")
+                        : "Drag a file in Finder, then shake it left and right with your mouse or trackpad.")
                 }
                 Divider()
                 Picker("Sensitivity", selection: $store.shakeSensitivity) {
@@ -86,7 +86,10 @@ struct SettingsRootView: View {
                         Text(sensitivity.title).tag(sensitivity)
                     }
                 }
+                .pickerStyle(.segmented)
                 .disabled(!store.shakeEnabled)
+                Text("High responds to smaller, slower movements.")
+                    .font(.caption).foregroundStyle(.secondary)
             }
         }
     }
@@ -148,7 +151,7 @@ struct SettingsRootView: View {
             SettingsGroup("Using Shelf", theme: store.theme) {
                 helpRow("Stage files", "Open Shelf from the menu bar or shortcut, then drop files or folders onto it.", symbol: "tray.and.arrow.down")
                 Divider()
-                helpRow("Move files", "Drag the center deck to move all files. Drag Move One to move the front file. Use Browse to choose which file is in front.", symbol: "arrow.up.right.square")
+                helpRow("Move files", "Drag the stack to move everything. Use Drag One Out for the front item. Click the list icon to choose a different item.", symbol: "arrow.up.right.square")
                 Divider()
                 helpRow("Clear the shelf", "Clear All drops every reference and closes the panel. Trash offers Undo for removed items. Your files stay in place when you clear or remove them.", symbol: "trash")
             }
@@ -312,7 +315,7 @@ private struct AppearancePreview: View {
             HStack {
                 Text("Clear All").foregroundStyle(.secondary)
                 Spacer()
-                Text("Move One").fontWeight(.semibold).foregroundStyle(Color.accentColor)
+                Text("Drag One Out").fontWeight(.semibold).foregroundStyle(Color.accentColor)
             }
             .font(.system(size: 7)).padding(.horizontal, 9).frame(height: 23)
         }

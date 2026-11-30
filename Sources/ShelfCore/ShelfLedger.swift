@@ -268,8 +268,10 @@ public struct ShakeClassifier: Sendable {
                 extremeX = point.x
             }
         }
+        // Reversals already reject vertical motion. Keep only a weak dominance
+        // check so a diagonal or slightly vertical shake is not discarded.
         guard reversals >= requiredReversals, horizontalTravel >= minimumExcursion,
-              horizontalTravel > verticalTravel * 1.35 else { return false }
+              horizontalTravel > verticalTravel * 0.5 else { return false }
         lastTrigger = sample.timestamp
         reset()
         return true

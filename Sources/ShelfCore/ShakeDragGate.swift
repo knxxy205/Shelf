@@ -10,67 +10,223 @@ public enum ShakeSensitivity: String, CaseIterable, Identifiable, Sendable {
         var classifier = ShakeClassifier()
         switch self {
         case .low:
-            classifier.window = 0.6
-            classifier.deadZone = 7
-            classifier.minimumExcursion = 46
+            classifier.window = 0.9
+            classifier.deadZone = 6
+            classifier.minimumExcursion = 44
+            classifier.requiredReversals = 2
         case .medium:
-            classifier.window = 0.72
+            classifier.window = 1.05
             classifier.deadZone = 5
-            classifier.minimumExcursion = 32
+            classifier.minimumExcursion = 28
             classifier.requiredReversals = 2
         case .high:
-            classifier.window = 0.85
-            classifier.deadZone = 4
-            classifier.minimumExcursion = 26
+            classifier.window = 1.25
+            classifier.deadZone = 3
+            classifier.minimumExcursion = 22
             classifier.requiredReversals = 2
         }
         return classifier
     }
 }
 
-/// A fresh file pasteboard can qualify a mouse gesture to show the panel.
-/// Only the panel's drop destination can accept the files.
+/// Cursor input establishes a candidate, never a file payload. The pasteboard
+/// generation and declared type are hints; only the drop destination reads URLs.
 public struct ShakeDragGate: Sendable {
-    private var start: (changeCount: Int, timestamp: TimeInterval)?
+    public enum SampleState: String, Sendable {
+        case inactive, active, inputEnded, timedOut
+    }
+
+    package enum IdleOutcome: Sendable {
+        case ignored, checkpointed, fileDragStarted
+    }
+
+    private struct Baseline: Sendable {
+        let changeCount: Int
+        let observedAt: TimeInterval
+    }
+
+    private struct Gesture: Sendable {
+        var baseline: Int
+        var earlierBaseline: Int?
+        var startedAt: TimeInterval
+        var lastDragEvent: TimeInterval?
+        var lastSample: TimeInterval?
+        var fileGeneration: Int?
+        var finished = false
+
+        func effectiveBaseline(for changeCount: Int) -> Int {
+            if changeCount == baseline, let earlierBaseline { return earlierBaseline }
+            return baseline
+        }
+    }
+
+    private static let dragGrace: TimeInterval = 0.75
+    private static let startGrace: TimeInterval = 3
+    private static let maxEventDelay: TimeInterval = 1.0
+    private static let baselineLifetime: TimeInterval = 0.5
+    private var lastInput: TimeInterval = -.infinity
+    private var checkpoint: Baseline?
+    private var gesture: Gesture?
     private var candidateChangeCount: Int?
+    private var lastSummonedChangeCount: Int?
     private var classifier: ShakeClassifier
-    private var didSummon = false
 
     public init(sensitivity: ShakeSensitivity = .medium) {
         classifier = sensitivity.classifier
     }
 
-    public mutating func mouseDown(changeCount: Int, timestamp: TimeInterval) {
-        mouseUp()
-        start = (changeCount, timestamp)
+    public var isSampling: Bool { gesture.map { !$0.finished } ?? false }
+
+    package var checkpointChangeCount: Int? { checkpoint?.changeCount }
+
+    /// Called only for a real unpressed pointer-moved event, not on a timer.
+    /// A generation change that appears while the pointer is idle starts a
+    /// candidate, which covers drags that never deliver a button event to us.
+    package mutating func idleMove(
+        timestamp: TimeInterval, observedAt: TimeInterval,
+        readCheckpoint: () -> (changeCount: Int, hasFileType: Bool, completedAt: TimeInterval)
+    ) -> IdleOutcome {
+        guard validInput(timestamp, observedAt: observedAt) else { return .ignored }
+        if let gesture {
+            guard gesture.finished,
+                  timestamp - (gesture.lastDragEvent ?? gesture.startedAt) > Self.dragGrace else { return .ignored }
+            self.gesture = nil
+        }
+        lastInput = timestamp
+        let reading = readCheckpoint()
+        if let checkpoint, checkpoint.changeCount != reading.changeCount, reading.hasFileType,
+           reading.completedAt - checkpoint.observedAt <= Self.baselineLifetime {
+            self.checkpoint = nil
+            clearMotion()
+            gesture = Gesture(baseline: reading.changeCount, earlierBaseline: checkpoint.changeCount,
+                              startedAt: timestamp)
+            return .fileDragStarted
+        }
+        checkpoint = Baseline(changeCount: reading.changeCount, observedAt: reading.completedAt)
+        return .checkpointed
     }
 
-    public mutating func mouseUp() {
-        start = nil
-        candidateChangeCount = nil
-        didSummon = false
-        classifier.reset()
+    @discardableResult
+    public mutating func mouseDown(timestamp: TimeInterval, observedAt: TimeInterval, readChangeCount: () -> Int) -> Bool {
+        guard validInput(timestamp, observedAt: observedAt) else { return false }
+        lastInput = timestamp
+        // A drag can publish before this callback runs. Keep the candidate that
+        // already qualified instead of resetting its baseline to the drag itself.
+        if let gesture, !gesture.finished, gesture.fileGeneration != nil { return true }
+        begin(timestamp: timestamp, dragEvent: false, readChangeCount: readChangeCount)
+        return true
+    }
+
+    public mutating func mouseDown(changeCount: Int, timestamp: TimeInterval) {
+        mouseDown(timestamp: timestamp, observedAt: timestamp) { changeCount }
+    }
+
+    @discardableResult
+    public mutating func nativeDrag(timestamp: TimeInterval, observedAt: TimeInterval, readChangeCount: () -> Int) -> Bool {
+        guard validInput(timestamp, observedAt: observedAt) else { return false }
+        lastInput = timestamp
+        if let gesture {
+            guard !gesture.finished else { return false }
+            self.gesture?.lastDragEvent = timestamp
+        } else {
+            begin(timestamp: timestamp, dragEvent: true, readChangeCount: readChangeCount)
+        }
+        return isSampling
+    }
+
+    @discardableResult
+    public mutating func mouseUp(timestamp: TimeInterval) -> Bool {
+        guard timestamp >= lastInput else { return false }
+        lastInput = timestamp
+        checkpoint = nil
+        gesture = nil
+        clearMotion()
+        return true
+    }
+
+    public mutating func finishSampling() {
+        gesture?.finished = true
+        checkpoint = nil
+        clearMotion()
+    }
+
+    public mutating func updateSensitivity(_ sensitivity: ShakeSensitivity) {
+        finishSampling()
+        classifier = sensitivity.classifier
+    }
+
+    public mutating func prepareSample(at timestamp: TimeInterval, leftButtonDown: Bool) -> SampleState {
+        guard let gesture, timestamp >= gesture.startedAt else { return .inactive }
+        guard timestamp - gesture.startedAt <= 30 else {
+            finishSampling()
+            return .timedOut
+        }
+        // Three Finger Drag does not set the physical left button. A recently
+        // delivered drag event or a fresh file generation is equally real input.
+        let dragRecent = gesture.lastDragEvent.map { timestamp - $0 <= Self.dragGrace } ?? false
+        if leftButtonDown || dragRecent || gesture.fileGeneration != nil { return .active }
+        guard timestamp - gesture.startedAt <= Self.startGrace else {
+            finishSampling()
+            return .inputEnded
+        }
+        // Keep sampling briefly after a Finder press so the drag can publish.
+        return .active
+    }
+
+    package func isFreshGeneration(_ changeCount: Int) -> Bool {
+        guard let gesture, !gesture.finished else { return false }
+        return changeCount != gesture.effectiveBaseline(for: changeCount)
+            && changeCount != lastSummonedChangeCount
+    }
+
+    package mutating func noteFileGeneration(_ changeCount: Int) {
+        guard isFreshGeneration(changeCount) else { return }
+        gesture?.fileGeneration = changeCount
     }
 
     public mutating func mouseDragged(
         _ sample: ShakeSample, changeCount: Int, hasFileType: Bool, leftButtonDown: Bool
     ) -> Bool {
-        guard let start, leftButtonDown, sample.timestamp >= start.timestamp,
-              sample.timestamp - start.timestamp <= 30 else {
-            mouseUp()
+        guard prepareSample(at: sample.timestamp, leftButtonDown: leftButtonDown) == .active,
+              let gesture else { return false }
+        guard sample.timestamp >= (gesture.lastSample ?? gesture.startedAt) else { return false }
+        self.gesture?.lastSample = sample.timestamp
+        guard hasFileType, isFreshGeneration(changeCount) else {
+            clearMotion()
             return false
         }
-        guard !didSummon else { return false }
-        guard changeCount != start.changeCount, hasFileType else {
-            candidateChangeCount = nil
-            classifier.reset()
-            return false
-        }
+        self.gesture?.fileGeneration = changeCount
         if candidateChangeCount != changeCount {
-            classifier.reset()
+            clearMotion()
             candidateChangeCount = changeCount
         }
-        didSummon = classifier.ingest(sample, fileDragIsActive: true)
-        return didSummon
+        guard classifier.ingest(sample, fileDragIsActive: true) else { return false }
+        lastSummonedChangeCount = changeCount
+        finishSampling()
+        return true
+    }
+
+    private func validInput(_ timestamp: TimeInterval, observedAt: TimeInterval) -> Bool {
+        let delay = observedAt - timestamp
+        return timestamp >= lastInput && delay >= 0 && delay <= Self.maxEventDelay
+    }
+
+    private mutating func begin(timestamp: TimeInterval, dragEvent: Bool, readChangeCount: () -> Int) {
+        let earlierBaseline: Int?
+        if let checkpoint, checkpoint.observedAt < timestamp,
+           timestamp - checkpoint.observedAt <= Self.baselineLifetime {
+            earlierBaseline = checkpoint.changeCount
+        } else {
+            earlierBaseline = nil
+        }
+        checkpoint = nil
+        clearMotion()
+        gesture = Gesture(baseline: readChangeCount(), earlierBaseline: earlierBaseline,
+                          startedAt: timestamp, lastDragEvent: dragEvent ? timestamp : nil)
+    }
+
+    private mutating func clearMotion() {
+        candidateChangeCount = nil
+        classifier.reset()
     }
 }
