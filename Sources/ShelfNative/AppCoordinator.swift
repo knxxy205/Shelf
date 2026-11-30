@@ -225,6 +225,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         window.backgroundColor = store.theme.windowColor
         let hostingView = NSHostingView(rootView: OnboardingView(
             store: store,
+            launchAtLogin: launchAtLogin,
             contentSize: contentRect.size,
             onTitleChange: { [weak window] title in window?.title = title },
             onFinish: { [weak window] in window?.close() }
@@ -245,7 +246,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
     }
 
     public func windowDidBecomeKey(_ notification: Notification) {
-        guard let window = notification.object as? NSWindow, window === settingsWindow else { return }
+        guard let window = notification.object as? NSWindow,
+              window === settingsWindow || window === onboardingWindow else { return }
         launchAtLogin.refresh()
     }
 

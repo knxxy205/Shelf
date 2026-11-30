@@ -57,7 +57,7 @@ struct SettingsRootView: View {
         VStack(alignment: .leading, spacing: 19) {
             SettingsHeading("General", detail: "Control when Shelf opens, what it shows, and when it closes.")
             SettingsGroup("Shelf behavior", theme: store.theme) {
-                launchAtLoginRow
+                LaunchAtLoginRow(setting: launchAtLogin)
                 Divider()
                 Toggle(isOn: $store.menuBarVisible) {
                     SettingLabel("Show in menu bar", detail: store.canHideMenuBar
@@ -87,29 +87,6 @@ struct SettingsRootView: View {
                     }
                 }
                 .disabled(!store.shakeEnabled)
-            }
-        }
-    }
-
-    private var launchAtLoginRow: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Toggle(isOn: Binding(get: { launchAtLogin.isEnabled }, set: { launchAtLogin.setEnabled($0) })) {
-                SettingLabel("Launch at Login", detail: launchAtLogin.detail)
-            }
-            .disabled(!launchAtLogin.canToggle)
-
-            if launchAtLogin.status == .requiresApproval {
-                HStack {
-                    Button("Open Login Items") { launchAtLogin.openLoginItems() }
-                    Button("Remove Login Item") { launchAtLogin.setEnabled(false) }
-                }
-            } else if launchAtLogin.errorMessage != nil {
-                Button("Open Login Items") { launchAtLogin.openLoginItems() }
-            }
-
-            if let error = launchAtLogin.errorMessage {
-                Text(error).font(.callout).foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
             }
         }
     }
@@ -249,6 +226,33 @@ private struct SettingsGroup<Content: View>: View {
                 .padding(13)
                 .background(theme.surface, in: RoundedRectangle(cornerRadius: 10))
                 .overlay { RoundedRectangle(cornerRadius: 10).strokeBorder(theme.divider) }
+        }
+    }
+}
+
+struct LaunchAtLoginRow: View {
+    @ObservedObject var setting: LaunchAtLoginSettings
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Toggle(isOn: Binding(get: { setting.isEnabled }, set: { setting.setEnabled($0) })) {
+                SettingLabel("Launch at Login", detail: setting.detail)
+            }
+            .disabled(!setting.canToggle)
+
+            if setting.status == .requiresApproval {
+                HStack {
+                    Button("Open Login Items") { setting.openLoginItems() }
+                    Button("Remove Login Item") { setting.setEnabled(false) }
+                }
+            } else if setting.errorMessage != nil {
+                Button("Open Login Items") { setting.openLoginItems() }
+            }
+
+            if let error = setting.errorMessage {
+                Text(error).font(.callout).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
     }
 }

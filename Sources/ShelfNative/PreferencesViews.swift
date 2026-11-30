@@ -4,6 +4,7 @@ import SwiftUI
 
 struct OnboardingView: View {
     @ObservedObject var store: ShelfStore
+    let launchAtLogin: LaunchAtLoginSettings
     let contentSize: CGSize
     var onTitleChange: (String) -> Void
     var onFinish: () -> Void
@@ -73,45 +74,52 @@ struct OnboardingView: View {
     }
 
     private var setupContent: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            Text("Make yourself at home.").font(.system(size: 24, weight: .bold)).padding(.top, 25)
-            Text("A few preferences, then you’re ready.").font(.system(size: 13)).foregroundStyle(.secondary).padding(.top, 7)
-            VStack(spacing: 0) {
-                Toggle(isOn: $store.shakeEnabled) {
-                    preferenceLabel("Shake to open", detail: store.shakeEnabled && !store.shakeMonitoring
-                        ? "Mouse monitoring is unavailable."
-                        : "Try while dragging files from Finder.")
+        ScrollView {
+            VStack(alignment: .leading, spacing: 0) {
+                Text("Make yourself at home.").font(.system(size: 24, weight: .bold))
+                Text("A few preferences, then you’re ready.").font(.system(size: 13)).foregroundStyle(.secondary).padding(.top, 7)
+                VStack(spacing: 0) {
+                    LaunchAtLoginRow(setting: launchAtLogin)
+                        .padding(.vertical, 9)
+                        .frame(minHeight: 50)
+                    Divider()
+                    Toggle(isOn: $store.shakeEnabled) {
+                        preferenceLabel("Shake to open", detail: store.shakeEnabled && !store.shakeMonitoring
+                            ? "Mouse monitoring is unavailable."
+                            : "Try while dragging files from Finder.")
+                    }
+                    .frame(minHeight: 50)
+                    Divider()
+                    Toggle(isOn: $store.menuBarVisible) {
+                        preferenceLabel("Keep in menu bar", detail: "Open your shelf at any time.")
+                    }
+                    .disabled(!store.canHideMenuBar)
+                    .frame(minHeight: 50)
+                    Divider()
+                    HStack {
+                        preferenceLabel("Keyboard shortcut", detail: "Open Shelf without dragging a file.")
+                        Spacer()
+                        Text(store.canHideMenuBar ? store.shortcut.displayName : "Unavailable")
+                            .font(.system(size: 11, design: .monospaced))
+                            .padding(.horizontal, 8).padding(.vertical, 4)
+                            .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 5))
+                    }
+                    .frame(minHeight: 50)
                 }
-                .frame(height: 58)
-                Divider()
-                Toggle(isOn: $store.menuBarVisible) {
-                    preferenceLabel("Keep in menu bar", detail: "Open your shelf at any time.")
-                }
-                .disabled(!store.canHideMenuBar)
-                .frame(height: 58)
-                Divider()
-                HStack {
-                    preferenceLabel("Keyboard shortcut", detail: "Open Shelf without dragging a file.")
-                    Spacer()
-                    Text(store.canHideMenuBar ? store.shortcut.displayName : "Unavailable")
-                        .font(.system(size: 11, design: .monospaced))
-                        .padding(.horizontal, 8).padding(.vertical, 4)
-                        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 5))
-                }
-                .frame(height: 58)
+                .padding(.horizontal, 14)
+                .background(Color(nsColor: .controlBackgroundColor).opacity(0.72), in: RoundedRectangle(cornerRadius: 10))
+                .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.black.opacity(0.08), lineWidth: 0.5))
+                .toggleStyle(.switch)
+                .padding(.top, 16)
+                Text("You can change these later in Settings.")
+                    .font(.system(size: 11)).foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity).padding(.top, 12)
             }
-            .padding(.horizontal, 14)
-            .background(Color(nsColor: .controlBackgroundColor).opacity(0.72), in: RoundedRectangle(cornerRadius: 10))
-            .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.black.opacity(0.08), lineWidth: 0.5))
-            .toggleStyle(.switch)
-            .padding(.top, 22)
-            Spacer(minLength: 0)
-            Text("You can change these later in Settings.").font(.system(size: 11)).foregroundStyle(.secondary).frame(maxWidth: .infinity)
-            Text("Shelf explains any macOS access it needs, when needed.").font(.system(size: 10)).foregroundStyle(.secondary).frame(maxWidth: .infinity).padding(.top, 8)
-                .padding(.bottom, 16)
+            .padding(.horizontal, 36)
+            .padding(.top, 20)
+            .padding(.bottom, 16)
         }
-        .padding(.horizontal, 36)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .frame(maxHeight: .infinity)
     }
 
     private func preferenceLabel(_ title: String, detail: String) -> some View {

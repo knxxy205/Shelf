@@ -2,9 +2,9 @@
 
 A temporary place for files while you find where they need to go.
 
-**[Download Shelf for Mac (.dmg)](https://github.com/knxxy205/Shelf/releases/download/v0.1.0/Shelf-0.1.0-universal-local.dmg)** · [Release notes](https://github.com/knxxy205/Shelf/releases/tag/v0.1.0)
+**[Download Shelf for Mac (.dmg)](https://github.com/knxxy205/Shelf/releases/download/v0.1.1/Shelf-0.1.1-universal-local.dmg)** · [Release notes](https://github.com/knxxy205/Shelf/releases/tag/v0.1.1)
 
-macOS 14 Sonoma or later · Intel & Apple Silicon · v0.1.0 Developer Preview
+macOS 14 Sonoma or later · Intel & Apple Silicon · v0.1.1 Developer Preview
 
 ## How it works
 
@@ -23,7 +23,7 @@ Trash and Clear All only remove references from Shelf. Your original files stay 
 
 ## Install
 
-1. [Download the Universal DMG](https://github.com/knxxy205/Shelf/releases/download/v0.1.0/Shelf-0.1.0-universal-local.dmg) and open it.
+1. [Download the Universal DMG](https://github.com/knxxy205/Shelf/releases/download/v0.1.1/Shelf-0.1.1-universal-local.dmg) and open it.
 2. Drag **Shelf.app** into **Applications**.
 3. Open **Shelf** from Applications and follow the one-time setup.
 
@@ -33,7 +33,7 @@ The preview is ad hoc signed and has yet to be notarized by Apple, so macOS Gate
 
 Open **Settings** from the panel or menu bar to switch between Light and Dark, change the global shortcut, or configure file previews and auto-hide. You can also try the experimental shake gesture while dragging files in Finder.
 
-In the current source build, enable **Settings → General → Launch at Login** to start Shelf in the menu bar when you sign in to your Mac. It starts off by default. If macOS asks for approval, use **Open Login Items** in Shelf. This feature is not included in the existing v0.1.0 download.
+On first launch, choose whether to **Launch at Login** on the **Set up Shelf** screen. It starts off by default and can be changed later in **Settings → General**. If macOS asks for approval, use **Open Login Items** in Shelf.
 
 ## Build from source
 
