@@ -2,9 +2,9 @@
 
 A temporary place for files while you find where they need to go.
 
-**[Download Shelf for Mac (.dmg)](https://github.com/knxxy205/Shelf/releases/download/v0.1.1/Shelf-0.1.1-universal-local.dmg)** · [Latest release notes](https://github.com/knxxy205/Shelf/releases/tag/v0.1.1)
+**[Download Shelf for Mac (.dmg)](https://github.com/knxxy205/Shelf/releases/download/v0.1.2/Shelf-0.1.2-universal-local.dmg)** · [Release notes](https://github.com/knxxy205/Shelf/releases/tag/v0.1.2)
 
-macOS 14 Sonoma or later · Intel & Apple Silicon · latest downloadable build: v0.1.1. The v0.1.2 source update is on `main`; its Universal installer is pending release.
+macOS 14 Sonoma or later · Intel & Apple Silicon · v0.1.2 Developer Preview
 
 ## How it works
 
@@ -24,7 +24,7 @@ Trash and Clear All only remove references from Shelf. Your original files stay 
 
 ## Install
 
-1. [Download the latest published Universal DMG (v0.1.1)](https://github.com/knxxy205/Shelf/releases/download/v0.1.1/Shelf-0.1.1-universal-local.dmg) and open it.
+1. [Download the latest published Universal DMG (v0.1.2)](https://github.com/knxxy205/Shelf/releases/download/v0.1.2/Shelf-0.1.2-universal-local.dmg) and open it.
 2. Drag **Shelf.app** into **Applications**.
 3. Open **Shelf** from Applications and follow the one-time setup.
 
