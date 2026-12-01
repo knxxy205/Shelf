@@ -1,6 +1,10 @@
 # Shelf for macOS
 
+<img src="assets/shelf-app-icon.svg" width="96" height="96" alt="Shelf's teal 3D app icon">
+
 A temporary place for files while you find where they need to go.
+
+The v0.1.3 source update introduces the teal 3D app icon, also used in Welcome and About. The latest published installer below is still v0.1.2.
 
 **[Download Shelf for Mac (.dmg)](https://github.com/knxxy205/Shelf/releases/download/v0.1.2/Shelf-0.1.2-universal-local.dmg)** · [Release notes](https://github.com/knxxy205/Shelf/releases/tag/v0.1.2)
 

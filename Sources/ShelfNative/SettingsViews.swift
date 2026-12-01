@@ -136,9 +136,7 @@ struct SettingsRootView: View {
         VStack(alignment: .leading, spacing: 19) {
             HStack(spacing: 15) {
                 ShelfBrandMark()
-                    .frame(width: 46, height: 46)
                     .frame(width: 68, height: 68)
-                    .background(store.theme.inset, in: RoundedRectangle(cornerRadius: 15))
                     .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 5) {
                     Text("Shelf").font(.system(size: 27, weight: .bold))

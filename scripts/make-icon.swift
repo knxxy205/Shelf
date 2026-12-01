@@ -2,7 +2,7 @@ import AppKit
 import Foundation
 
 let arguments = CommandLine.arguments
-precondition(arguments.count == 3, "Usage: make-icon.swift <logo.svg> <iconset directory>")
+precondition(arguments.count == 3, "Usage: make-icon.swift <app-icon.svg> <iconset directory>")
 let logoURL = URL(fileURLWithPath: arguments[1])
 let iconset = URL(fileURLWithPath: arguments[2], isDirectory: true)
 
@@ -26,22 +26,16 @@ for points in sizes {
         NSGraphicsContext.current = context
         context.imageInterpolation = .high
         let side = CGFloat(pixels)
-        let tileRect = NSRect(x: side * 0.09375, y: side * 0.09375, width: side * 0.8125, height: side * 0.8125)
-        let tile = NSBezierPath(roundedRect: tileRect, xRadius: side * 0.18, yRadius: side * 0.18)
-        NSColor(srgbRed: 0.105, green: 0.112, blue: 0.126, alpha: 1).setFill()
-        tile.fill()
-        NSColor.white.withAlphaComponent(0.20).setStroke()
-        tile.lineWidth = max(0.5, side * 0.006)
-        tile.stroke()
-
-        let markRect = NSRect(x: side * 0.24, y: side * 0.24, width: side * 0.52, height: side * 0.52)
-        let graphics = context.cgContext
-        graphics.beginTransparencyLayer(auxiliaryInfo: nil)
-        logo.draw(in: markRect)
-        graphics.setBlendMode(.sourceAtop)
-        graphics.setFillColor(red: 0.96, green: 0.98, blue: 0.99, alpha: 1)
-        graphics.fill(markRect)
-        graphics.endTransparencyLayer()
+        // The SVG contains the complete colored tile, bevel and paper mark.
+        // Fit its 118/128-width tile to the usual macOS 832/1024 icon footprint.
+        let artworkSide = side * (0.8125 * 128.0 / 118.0)
+        let inset = (side - artworkSide) / 2
+        let shadow = NSShadow()
+        shadow.shadowColor = NSColor(srgbRed: 0.02, green: 0.10, blue: 0.12, alpha: 0.24)
+        shadow.shadowBlurRadius = side * 0.035
+        shadow.shadowOffset = NSSize(width: 0, height: -side * 0.018)
+        shadow.set()
+        logo.draw(in: NSRect(x: inset, y: inset, width: artworkSide, height: artworkSide))
         NSGraphicsContext.restoreGraphicsState()
 
         guard let data = bitmap.representation(using: .png, properties: [:]) else {

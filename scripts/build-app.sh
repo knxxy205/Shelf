@@ -49,11 +49,12 @@ cp "$ROOT/Resources/Info.plist" "$CONTENTS/Info.plist"
 cp "$ROOT/Resources/Shelf.entitlements" "$CONTENTS/Resources/Shelf.entitlements"
 
 cp "$ROOT/assets/shelf-offset-provisional.svg" "$CONTENTS/Resources/ShelfOffset.svg"
+cp "$ROOT/assets/shelf-app-icon.svg" "$CONTENTS/Resources/ShelfAppIcon.svg"
 
 ICON_WORK="$(mktemp -d "${TMPDIR:-/tmp}/shelf-icon.XXXXXX")"
 trap 'rm -rf "$ICON_WORK"' EXIT
 mkdir "$ICON_WORK/ShelfIcon.iconset"
-swift "$ROOT/scripts/make-icon.swift" "$CONTENTS/Resources/ShelfOffset.svg" "$ICON_WORK/ShelfIcon.iconset"
+swift "$ROOT/scripts/make-icon.swift" "$CONTENTS/Resources/ShelfAppIcon.svg" "$ICON_WORK/ShelfIcon.iconset"
 iconutil --convert icns --output "$CONTENTS/Resources/ShelfIcon.icns" "$ICON_WORK/ShelfIcon.iconset"
 
 xattr -cr "$APP_DIR"

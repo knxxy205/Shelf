@@ -13,8 +13,8 @@ public enum ShelfNative {
 
 struct ShelfBrandMark: View {
     var body: some View {
-        if let url = Bundle.main.resourceURL?.appendingPathComponent("ShelfOffset.svg"), let image = NSImage(contentsOf: url) {
-            Image(nsImage: image).renderingMode(.template).resizable().scaledToFit().foregroundStyle(.primary)
+        if let url = Bundle.main.resourceURL?.appendingPathComponent("ShelfIcon.icns"), let image = NSImage(contentsOf: url) {
+            Image(nsImage: image).renderingMode(.original).resizable().scaledToFit()
         } else {
             Image(systemName: "square.stack.3d.up.fill").resizable().scaledToFit().foregroundStyle(Color.accentColor)
         }
