@@ -4,11 +4,11 @@
 
 A temporary place for files while you find where they need to go.
 
-The v0.1.3 source update introduces the teal 3D app icon, also used in Welcome and About. The latest published installer below is still v0.1.2.
+v0.1.3 introduces the teal 3D app icon, also used in Welcome and About.
 
-**[Download Shelf for Mac (.dmg)](https://github.com/knxxy205/Shelf/releases/download/v0.1.2/Shelf-0.1.2-universal-local.dmg)** · [Release notes](https://github.com/knxxy205/Shelf/releases/tag/v0.1.2)
+**[Download Shelf for Mac (.dmg)](https://github.com/knxxy205/Shelf/releases/download/v0.1.3/Shelf-0.1.3-universal-local.dmg)** · [Release notes](https://github.com/knxxy205/Shelf/releases/tag/v0.1.3)
 
-macOS 14 Sonoma or later · Intel & Apple Silicon · v0.1.2 Developer Preview
+macOS 14 Sonoma or later · Intel & Apple Silicon · v0.1.3 Developer Preview
 
 ## How it works
 
@@ -28,7 +28,7 @@ Trash and Clear All only remove references from Shelf. Your original files stay 
 
 ## Install
 
-1. [Download the latest published Universal DMG (v0.1.2)](https://github.com/knxxy205/Shelf/releases/download/v0.1.2/Shelf-0.1.2-universal-local.dmg) and open it.
+1. [Download the latest published Universal DMG (v0.1.3)](https://github.com/knxxy205/Shelf/releases/download/v0.1.3/Shelf-0.1.3-universal-local.dmg) and open it.
 2. Drag **Shelf.app** into **Applications**.
 3. Open **Shelf** from Applications and follow the one-time setup.
 
