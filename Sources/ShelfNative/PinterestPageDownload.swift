@@ -1,11 +1,12 @@
 import Foundation
 
-/// Reads only a bounded public HTML head. No rendering, script execution or
-/// subresource fetching; stop the request once the head has arrived.
+/// Reads a bounded public HTML prefix. No rendering, script execution or
+/// subresource fetching. Stop early if the head already identifies the photo.
 package final class PinterestPageDownload: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     private let lock = NSLock()
     private let artifacts: OwnedArtifactStore
     private let configuration: URLSessionConfiguration?
+    private let timeout: TimeInterval
     private let downloadID = UUID()
     private var session: URLSession?
     private var task: URLSessionDataTask?
@@ -13,16 +14,19 @@ package final class PinterestPageDownload: NSObject, URLSessionDataDelegate, @un
     private var cancelled = false
     // Delegate callbacks are serialized on one queue; cancellation never reads buffer.
     private var buffer = Data()
+    private var passedHead = false
     private var page: URL?
     private var redirects = 0
 
-    package init(artifacts: OwnedArtifactStore, configuration: URLSessionConfiguration?) {
+    package init(artifacts: OwnedArtifactStore, configuration: URLSessionConfiguration?, timeout: TimeInterval = 60) {
         self.artifacts = artifacts
         self.configuration = configuration
+        self.timeout = timeout
     }
 
     package func run(_ url: URL) async throws -> URL {
-        guard PinterestImageResolver.isPin(url) else { throw OwnedArtifactStore.Failure.invalidImage }
+        guard PinterestImageResolver.isPin(url) else { throw BrowserImportIssue.noPublicPhoto }
+        guard timeout > 0 else { throw BrowserImportIssue.network }
         artifacts.trackDownload(downloadID, bytes: 0)
         defer { artifacts.endDownload(downloadID) }
         return try await withTaskCancellationHandler {
@@ -36,8 +40,8 @@ package final class PinterestPageDownload: NSObject, URLSessionDataDelegate, @un
                 config.urlCredentialStorage = nil
                 config.urlCache = nil
                 config.requestCachePolicy = .reloadIgnoringLocalCacheData
-                config.timeoutIntervalForRequest = 15
-                config.timeoutIntervalForResource = 60
+                config.timeoutIntervalForRequest = min(15, timeout)
+                config.timeoutIntervalForResource = timeout
                 let queue = OperationQueue()
                 queue.maxConcurrentOperationCount = 1
                 queue.qualityOfService = .utility
@@ -67,11 +71,15 @@ package final class PinterestPageDownload: NSObject, URLSessionDataDelegate, @un
     }
 
     package func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse, completionHandler: @escaping @Sendable (URLSession.ResponseDisposition) -> Void) {
-        guard let response = response as? HTTPURLResponse, (200..<300).contains(response.statusCode),
-              let page = response.url, PinterestImageResolver.isPin(page),
+        if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+            completionHandler(.cancel)
+            finish(.failure(BrowserImportIssue.http(http.statusCode)))
+            return
+        }
+        guard response is HTTPURLResponse, let page = response.url, PinterestImageResolver.isPin(page),
               ["text/html", "application/xhtml+xml"].contains(response.mimeType?.lowercased() ?? "") else {
             completionHandler(.cancel)
-            finish(.failure(OwnedArtifactStore.Failure.invalidImage))
+            finish(.failure(BrowserImportIssue.noPublicPhoto))
             return
         }
         self.page = page
@@ -82,19 +90,22 @@ package final class PinterestPageDownload: NSObject, URLSessionDataDelegate, @un
         lock.lock(); let live = continuation != nil && !cancelled; lock.unlock()
         guard live else { return }
         // A callback chunk may already exceed our limit; retain at most this prefix.
-        buffer.append(data.prefix(PinterestImageResolver.metadataLimit - buffer.count))
+        let previousCount = buffer.count
+        buffer.append(data.prefix(PinterestImageResolver.metadataLimit - previousCount))
         artifacts.trackDownload(downloadID, bytes: Int64(buffer.count))
-        let text = String(decoding: buffer, as: UTF8.self)
-        if let end = text.range(of: "</head>", options: .caseInsensitive) {
-            resolve(Data(text[..<end.upperBound].utf8))
-        } else if buffer.count >= PinterestImageResolver.metadataLimit {
-            finish(.failure(OwnedArtifactStore.Failure.invalidImage))
+        if !passedHead, let end = PinterestImageResolver.endOfHead(in: buffer, previousCount: previousCount) {
+            passedHead = true
+            if let page, let image = PinterestImageResolver.imageInHead(buffer[..<end], page: page) {
+                finish(.success(image))
+                return
+            }
         }
+        if buffer.count == PinterestImageResolver.metadataLimit { resolveStreamedMetadata() }
     }
 
-    private func resolve(_ data: Data) {
-        guard let page, let image = PinterestImageResolver.imageInPage(data, page: page) else {
-            finish(.failure(OwnedArtifactStore.Failure.invalidImage)); return
+    private func resolveStreamedMetadata() {
+        guard passedHead, let page, let image = PinterestImageResolver.imageInStreamedMetadata(buffer, page: page) else {
+            finish(.failure(BrowserImportIssue.noPublicPhoto)); return
         }
         finish(.success(image))
     }
@@ -104,14 +115,14 @@ package final class PinterestPageDownload: NSObject, URLSessionDataDelegate, @un
         guard live else { return }
         if cancelled { finish(.failure(CancellationError())) }
         else if let error { finish(.failure(error)) }
-        else { resolve(buffer) }
+        else { resolveStreamedMetadata() }
     }
 
     package func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
         redirects += 1
         guard redirects <= 5, let url = request.url, PinterestImageResolver.allowsPageRedirect(url) else {
             completionHandler(nil)
-            finish(.failure(OwnedArtifactStore.Failure.invalidImage)); return
+            finish(.failure(BrowserImportIssue.unsafeRedirect)); return
         }
         completionHandler(request)
     }

@@ -63,16 +63,19 @@ public struct ShakeDragGate: Sendable {
     private static let dragGrace: TimeInterval = 0.75
     private static let startGrace: TimeInterval = 3
     private static let maxEventDelay: TimeInterval = 1.0
-    private static let baselineLifetime: TimeInterval = 0.5
+    private static let finderCheckpointLifetime: TimeInterval = 0.5
+    private static let browserCheckpointLifetime: TimeInterval = 2
     private var lastInput: TimeInterval = -.infinity
     private var checkpoint: Baseline?
     private var gesture: Gesture?
     private var candidateChangeCount: Int?
     private var lastSummonedChangeCount: Int?
     private var classifier: ShakeClassifier
+    private let allowsLatchedGeneration: Bool
 
-    public init(sensitivity: ShakeSensitivity = .medium) {
+    public init(sensitivity: ShakeSensitivity = .medium, allowsLatchedGeneration: Bool = true) {
         classifier = sensitivity.classifier
+        self.allowsLatchedGeneration = allowsLatchedGeneration
     }
 
     public var isSampling: Bool { gesture.map { !$0.finished } ?? false }
@@ -94,8 +97,9 @@ public struct ShakeDragGate: Sendable {
         }
         lastInput = timestamp
         let reading = readCheckpoint()
-        if let checkpoint, checkpoint.changeCount != reading.changeCount, reading.hasFileType,
-           reading.completedAt - checkpoint.observedAt <= Self.baselineLifetime {
+        if allowsLatchedGeneration, let checkpoint,
+           checkpoint.changeCount != reading.changeCount, reading.hasFileType,
+           reading.completedAt - checkpoint.observedAt <= Self.finderCheckpointLifetime {
             self.checkpoint = nil
             clearMotion()
             gesture = Gesture(baseline: reading.changeCount, earlierBaseline: checkpoint.changeCount,
@@ -164,7 +168,11 @@ public struct ShakeDragGate: Sendable {
         // Three Finger Drag does not set the physical left button. A recently
         // delivered drag event or a fresh file generation is equally real input.
         let dragRecent = gesture.lastDragEvent.map { timestamp - $0 <= Self.dragGrace } ?? false
-        if leftButtonDown || dragRecent || gesture.fileGeneration != nil { return .active }
+        if leftButtonDown || dragRecent || (allowsLatchedGeneration && gesture.fileGeneration != nil) { return .active }
+        if !allowsLatchedGeneration, gesture.fileGeneration != nil {
+            finishSampling()
+            return .inputEnded
+        }
         guard timestamp - gesture.startedAt <= Self.startGrace else {
             finishSampling()
             return .inputEnded
@@ -190,6 +198,10 @@ public struct ShakeDragGate: Sendable {
         guard prepareSample(at: sample.timestamp, leftButtonDown: leftButtonDown) == .active,
               let gesture else { return false }
         guard sample.timestamp >= (gesture.lastSample ?? gesture.startedAt) else { return false }
+        if !allowsLatchedGeneration {
+            let dragRecent = gesture.lastDragEvent.map { sample.timestamp - $0 <= Self.dragGrace } ?? false
+            guard leftButtonDown || dragRecent else { clearMotion(); return false }
+        }
         self.gesture?.lastSample = sample.timestamp
         guard hasFileType, isFreshGeneration(changeCount) else {
             clearMotion()
@@ -213,8 +225,11 @@ public struct ShakeDragGate: Sendable {
 
     private mutating func begin(timestamp: TimeInterval, dragEvent: Bool, readChangeCount: () -> Int) {
         let earlierBaseline: Int?
+        // Chromium can publish a drag before the first observed callback.
+        // Allow a short pause over its source, but still require a pre-event observation.
+        let lifetime = allowsLatchedGeneration ? Self.finderCheckpointLifetime : Self.browserCheckpointLifetime
         if let checkpoint, checkpoint.observedAt < timestamp,
-           timestamp - checkpoint.observedAt <= Self.baselineLifetime {
+           timestamp - checkpoint.observedAt <= lifetime {
             earlierBaseline = checkpoint.changeCount
         } else {
             earlierBaseline = nil

@@ -31,6 +31,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
     private var manuallyPlaced = false
     private var panelDragStart: NSPoint?
     private var settingsWindow: NSWindow?
+    private var systemAppearanceObservation: NSKeyValueObservation?
     private lazy var launchAtLogin = LaunchAtLoginSettings()
     private var onboardingWindow: NSWindow?
     private var hotKey: HotKeyRegistration?
@@ -62,7 +63,13 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         store.onShakePreferenceChange = { [weak self] in self?.updateShakeMonitor() }
         store.onShortcutPreferenceChange = { [weak self] in self?.updateHotKey() }
         store.onShortcutReplacement = { [weak self] shortcut in self?.registerHotKey(shortcut) == true }
-        store.onThemeChange = { [weak self] theme in self?.applyTheme(theme) }
+        store.onThemeChange = { [weak self] in self?.applyTheme() }
+        store.updateSystemTheme(ShelfTheme(effectiveAppearance: NSApp.effectiveAppearance))
+        systemAppearanceObservation = NSApp.observe(\.effectiveAppearance) { [weak self] _, _ in
+            Task { @MainActor [weak self] in
+                self?.store.updateSystemTheme(ShelfTheme(effectiveAppearance: NSApp.effectiveAppearance))
+            }
+        }
         updateHotKey()
         shakeMonitor.shouldSample = { [weak self] in
             guard let self, !self.isPaused else { return false }
@@ -87,6 +94,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         hotKey?.invalidate()
         hotKey = nil
         shakeMonitor.stop()
+        systemAppearanceObservation?.invalidate()
         shelfPanel?.orderOut(nil)
         store.shutdown()
     }
@@ -187,12 +195,15 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         return true
     }
 
-    private func applyTheme(_ theme: ShelfTheme) {
-        shelfPanel?.appearance = theme.windowAppearance
-        for window in [settingsWindow, onboardingWindow].compactMap({ $0 }) {
-            window.appearance = theme.windowAppearance
-            window.backgroundColor = theme.windowColor
+    private func applyTheme() {
+        for window in [shelfPanel, settingsWindow, onboardingWindow].compactMap({ $0 }) {
+            applyTheme(to: window)
         }
+    }
+
+    private func applyTheme(to window: NSWindow) {
+        window.appearance = store.appearancePreference == .system ? nil : store.theme.windowAppearance
+        if !(window is ShelfPanel) { window.backgroundColor = store.theme.windowColor }
     }
 
     private func updateShakeMonitor() {
@@ -220,7 +231,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
             panel.hasShadow = true
             panel.isOpaque = false
             panel.backgroundColor = .clear
-            panel.appearance = store.theme.windowAppearance
+            applyTheme(to: panel)
             panel.hidesOnDeactivate = false
             panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
             let dropReceiver = DropReceiverView(frame: NSRect(x: 0, y: 0, width: 261, height: 326))
@@ -288,8 +299,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
             window.title = "Shelf Settings"
             window.titlebarAppearsTransparent = true
             window.isOpaque = true
-            window.appearance = store.theme.windowAppearance
-            window.backgroundColor = store.theme.windowColor
+            applyTheme(to: window)
             window.isReleasedWhenClosed = false
             let hostingView = NSHostingView(rootView: SettingsRootView(store: store, launchAtLogin: launchAtLogin, updates: updates))
             hostingView.sizingOptions = []
@@ -315,8 +325,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         let contentRect = NSWindow.contentRect(forFrameRect: frame, styleMask: style)
         let window = NSWindow(contentRect: contentRect, styleMask: style, backing: .buffered, defer: false)
         window.title = "Welcome to Shelf"
-        window.appearance = store.theme.windowAppearance
-        window.backgroundColor = store.theme.windowColor
+        applyTheme(to: window)
         let hostingView = NSHostingView(rootView: OnboardingView(
             store: store,
             launchAtLogin: launchAtLogin,

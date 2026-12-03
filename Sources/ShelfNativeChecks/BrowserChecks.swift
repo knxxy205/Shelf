@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import ShelfCore
 import ShelfNative
 import UniformTypeIdentifiers
@@ -65,6 +66,7 @@ enum BrowserChecks {
         let payloads = BrowserDropPayload.read(board)
         try check(payloads.count == 1, "image plus companion URL is one item")
         if case .pasteboardImage = payloads[0] {} else { throw Failure(message: "encoded image must outrank companion link") }
+        try checkWebKitLinkPasteboard()
         let remote = URL(string: "https://EXAMPLE.com/path?q=1#photo")!
         try check(ShelfLedger.validWebURL(remote)?.absoluteString == "https://example.com/path?q=1#photo", "conservative link normalization keeps query and fragment")
         try check(ShelfLedger.validWebURL(URL(string: "https://user:password@example.com/")!) == nil, "credential-bearing URL rejected")
@@ -201,31 +203,164 @@ enum BrowserChecks {
         if case .promise = promised[0] {} else { throw Failure(message: "native promise declaration must outrank file/image alternatives") }
         withExtendedLifetime(provider) {}
         withExtendedLifetime(promiser) {}
+        try await checkVisiblePreviews(store: store, png: png)
         try await checkCapacity(store: store, directory: directory)
         try await checkDownloads(store: store)
+        try await checkPinterestDropFallback(store: store, remotePNG: png)
         try await checkPromises(store: store, png: png)
         try await checkPause(store: store, defaults: defaults)
+    }
+
+    private static func checkWebKitLinkPasteboard() throws {
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let format = NSPasteboard.PasteboardType("WebURLsWithTitlesPboardType")
+        let url = URL(string: "https://example.com/path?q=1#part")!
+
+        func payload(_ propertyList: Any) throws -> BrowserDropPayload? {
+            // WebKit writes this legacy type through NSPasteboard. AppKit maps
+            // it to a UTI when the receiver enumerates NSPasteboardItem values.
+            board.declareTypes([format], owner: nil)
+            try check(board.setPropertyList(propertyList, forType: format), "WebKit property list written")
+            return BrowserDropPayload.read(board).first
+        }
+
+        guard case .link(let actual) = try payload([[url.absoluteString], ["Example"]]) else {
+            throw Failure(message: "WebKit URL/title without public.url should be a link")
+        }
+        try check(actual == url, "WebKit link keeps path, query, and fragment")
+        guard case .pinterest = try payload([["https://id.pinterest.com/pin/12345/"], ["Pin"]]) else {
+            throw Failure(message: "WebKit Pinterest link should reach the existing photo resolver")
+        }
+        for invalid in [["file:///tmp/example.png"], ["javascript:alert(1)"], [String(repeating: "x", count: 17_000)]] {
+            guard case .rejected = try payload([invalid, ["Example"]]) else {
+                throw Failure(message: "WebKit links must obey scheme and size validation")
+            }
+        }
+        guard case .rejected = try payload([url.absoluteString, "Incorrect shape"]) else {
+            throw Failure(message: "malformed URL/title property list should be rejected")
+        }
+        print("PASS: Safari WebKit drag links, Pinterest routing, and bounded invalid-payload rejection")
+    }
+
+    private static func checkVisiblePreviews(store: ShelfStore, png: Data) async throws {
+        // A locally generated 240 × 360 AVIF exercises the same format as browser imports.
+        let avif = Data(base64Encoded: """
+            AAAAIGZ0eXBhdmlmAAAAAGF2aWZtaWYxbWlhZk1BMUIAAAD5bWV0YQAAAAAAAAAvaGRscgAAAAAA
+            AAAAcGljdAAAAAAAAAAAAAAAAFBpY3R1cmVIYW5kbGVyAAAAAA5waXRtAAAAAAABAAAAHmlsb2MA
+            AAAARAAAAQABAAAAAQAAASEAAAArAAAAKGlpbmYAAAAAAAEAAAAaaW5mZQIAAAAAAQAAYXYwMUNv
+            bG9yAAAAAGppcHJwAAAAS2lwY28AAAAUaXNwZQAAAAAAAADwAAABaAAAABBwaXhpAAAAAAMICAgA
+            AAAMYXYxQ4EADAAAAAATY29scm5jbHgAAgACAAIAAAAAF2lwbWEAAAAAAAAAAQABBAECgwQAAAAz
+            bWRhdAoLAgAABR477OJXyAIyHBAAiwCBRQggQAAAAyT+anX1tX2qmpCb/LSdcac=
+            """, options: .ignoreUnknownCharacters)!
+        let square = try makePNG(width: 384, height: 384)
+        let distant = try makePNG(width: 512, height: 320)
+        let url = URL(string: "https://example.com/gallery")!
+        try check(store.stageBrowserDrop([
+            .imageData(png, source: nil), .imageData(avif, source: url),
+            .link(url), .imageData(square, source: nil), .imageData(distant, source: nil)
+        ]), "preview fixtures admitted")
+        try await eventually { store.entries.count == 5 && !store.hasPendingImports }
+        let front = store.entries[0], portrait = store.entries[1], link = store.entries[2], offscreen = store.entries[3], far = store.entries[4]
+        try check(store.entries.map(\.kind) == [.ownedImage, .ownedImage, .webLink, .ownedImage, .ownedImage], "real AVIF admitted alongside images and link")
+        store.select(front.id)
+        store.showDidOccur()
+        store.setVisibleImageRows([front.id, portrait.id, link.id])
+        try await eventually { store.thumbnails.count == 3 }
+        let frontSize = store.thumbnails[front.id]?.size ?? .zero
+        let portraitSize = store.thumbnails[portrait.id]?.size ?? .zero
+        try check(store.deckPreviewEntries.map(\.id) == [portrait.id, offscreen.id], "next two image cards supply the visible deck backs")
+        try check(frontSize.width == 288 && frontSize.width > frontSize.height, "front uses its full landscape preview")
+        try check(portraitSize.height == 128 && portraitSize.height > portraitSize.width, "visible row uses its own portrait preview")
+        try check(store.thumbnails[offscreen.id]?.size == CGSize(width: 96, height: 96), "second rear card uses a small bounded preview")
+        try check(store.attemptedThumbnails == [front.id, portrait.id, offscreen.id], "third offscreen image and web link are not decoded")
+        try check(store.decodedThumbnailBytes > 0 && store.decodedThumbnailBytes <= 4 * 1024 * 1024, "decoded preview cache is bounded")
+
+        store.setVisibleImageRows([far.id])
+        try await eventually { store.thumbnails[far.id]?.size == CGSize(width: 128, height: 80) }
+        try check(store.thumbnails[portrait.id]?.size.height == 96, "scrolled image remains only as a small deck-back preview")
+        store.select(far.id)
+        try await eventually { store.thumbnails[far.id]?.size == CGSize(width: 288, height: 180) }
+        store.setVisibleImageRows([portrait.id])
+        store.setVisibleImageRows([])
+        try await eventually {
+            guard let size = store.thumbnails[portrait.id]?.size else { return false }
+            return size.height == 96 && size.height > size.width
+        }
+        try check(Set(store.thumbnails.keys) == [far.id, front.id, portrait.id], "dismissing the list releases row-only previews and keeps the three-card deck")
+
+        store.setVisibleImageRows([portrait.id])
+        store.showFilePreviews = false
+        try check(store.thumbnails.isEmpty && store.decodedThumbnailBytes == 0, "turning previews off drops the cache")
+        store.showFilePreviews = true
+        try await eventually { store.thumbnails.count == 3 }
+        store.setVisibleImageRows([front.id])
+        store.hideDidOccur()
+        store.showDidOccur()
+        try await eventually { store.thumbnails.count == 3 }
+        try check(store.attemptedThumbnails == [far.id, front.id, portrait.id], "reopening restores front and two deck previews without stale row demand")
+        store.setVisibleImageRows([portrait.id])
+        store.clearAll()
+        try await eventually { store.canInstallUpdate }
+        try check(store.thumbnails.isEmpty && store.attemptedThumbnails.isEmpty && store.decodedThumbnailBytes == 0, "clear prevents late preview publication")
+        store.hideDidOccur()
+        print("PASS: bounded visible PNG/AVIF previews, offscreen/link exclusion, resize and preview cancellation")
     }
 
     private final class FixtureProtocol: URLProtocol, @unchecked Sendable {
         private static let stateLock = NSLock()
         nonisolated(unsafe) private static var png = Data()
         nonisolated(unsafe) private static var stopped = 0
+        nonisolated(unsafe) private static var paths: [String] = []
         private let lock = NSLock()
         private var cancelled = false
-        static func configure(_ data: Data) { stateLock.lock(); png = data; stopped = 0; stateLock.unlock() }
+        static func configure(_ data: Data) {
+            stateLock.lock(); defer { stateLock.unlock() }
+            png = data; stopped = 0; paths = []
+        }
         static var cancellationCount: Int { stateLock.lock(); defer { stateLock.unlock() }; return stopped }
-        override class func canInit(with request: URLRequest) -> Bool { request.url?.host == "fixture.invalid" }
+        static var requestedPaths: [String] { stateLock.lock(); defer { stateLock.unlock() }; return paths }
+        override class func canInit(with request: URLRequest) -> Bool {
+            guard let url = request.url else { return false }
+            return ["fixture.invalid", "id.pinterest.com", "i.pinimg.com"].contains(url.host ?? "")
+        }
         override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
         override func startLoading() {
-            let delay = request.url?.path == "/slow.png" ? 2.0 : 0.01
+            guard let url = request.url else { return }
+            Self.stateLock.lock(); Self.paths.append(url.path); Self.stateLock.unlock()
+            let delay = url.path == "/slow.png" || url.lastPathComponent == "144" ? 2.0 : 0.01
             DispatchQueue.global().asyncAfter(deadline: .now() + delay) { [self] in
                 lock.lock(); let wasCancelled = cancelled; lock.unlock()
-                guard !wasCancelled, let url = request.url else { return }
-                Self.stateLock.lock(); let bytes = Self.png; Self.stateLock.unlock()
-                let mime = url.path == "/wrong.png" ? "text/html" : "image/png"
-                let length = url.path == "/oversized.png" ? Int(OwnedArtifactStore.imageLimit + 1) : bytes.count
-                let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": mime, "Content-Length": String(length)])!
+                guard !wasCancelled else { return }
+                if url.lastPathComponent == "145" {
+                    client?.urlProtocol(self, didFailWithError: URLError(.notConnectedToInternet))
+                    return
+                }
+                if url.lastPathComponent == "abcdef04.png" {
+                    let target = URL(string: "https://fixture.invalid/redirected-photo.png")!
+                    let response = HTTPURLResponse(url: url, statusCode: 302, httpVersion: "HTTP/1.1",
+                                                   headerFields: ["Location": target.absoluteString])!
+                    client?.urlProtocol(self, wasRedirectedTo: URLRequest(url: target), redirectResponse: response)
+                    return
+                }
+                Self.stateLock.lock(); let remotePNG = Self.png; Self.stateLock.unlock()
+                let bytes: Data
+                let mime: String
+                let status: Int
+                if url.host == "id.pinterest.com" {
+                    let metadata = url.lastPathComponent == "142"
+                        ? "<meta property='og:image' content='https://i.pinimg.com/736x/ab/cd/ef/abcdef01.png'>" : ""
+                    bytes = Data("<html><head>\(metadata)</head></html>".utf8)
+                    mime = "text/html"
+                    status = url.lastPathComponent == "143" ? 403 : 200
+                } else {
+                    bytes = remotePNG
+                    mime = url.path == "/wrong.png" ? "text/html" : "image/png"
+                    status = url.lastPathComponent == "abcdef02.png" ? 404 : 200
+                }
+                let oversized = url.path == "/oversized.png" || url.lastPathComponent == "abcdef03.png"
+                let length = oversized ? Int(OwnedArtifactStore.imageLimit + 1) : bytes.count
+                let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": mime, "Content-Length": String(length)])!
                 client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
                 client?.urlProtocol(self, didLoad: bytes)
                 client?.urlProtocolDidFinishLoading(self)
@@ -259,6 +394,136 @@ enum BrowserChecks {
         try await eventually { store.canInstallUpdate }
         try check(store.entries.isEmpty && FixtureProtocol.cancellationCount > before, "Clear cancels URLSession and rejects late producer completion")
         print("PASS: disk-backed URLSession download, MIME/declared-size rejection, four-job admission, and producer cancellation via isolated URLProtocol fixture")
+    }
+
+    private final class RasterProvider: NSObject, NSPasteboardItemDataProvider, @unchecked Sendable {
+        private let lock = NSLock()
+        private let bytes: Data
+        private var count = 0
+        var reads: Int { lock.lock(); defer { lock.unlock() }; return count }
+        init(_ bytes: Data) { self.bytes = bytes }
+        func pasteboard(_ pasteboard: NSPasteboard?, item: NSPasteboardItem, provideDataForType type: NSPasteboard.PasteboardType) {
+            lock.lock(); count += 1; lock.unlock()
+            item.setData(bytes, forType: type)
+        }
+    }
+
+    private static func checkPinterestDropFallback(store: ShelfStore, remotePNG: Data) async throws {
+        let first = URL(string: "https://id.pinterest.com/pin/141/")!
+        let withMetadata = URL(string: "https://id.pinterest.com/pin/142/")!
+        let denied = URL(string: "https://id.pinterest.com/pin/143/")!
+        let slow = URL(string: "https://id.pinterest.com/pin/144/")!
+        let offline = URL(string: "https://id.pinterest.com/pin/145/")!
+        let cdn = URL(string: "https://i.pinimg.com/736x/ab/cd/ef/abcdef02.png")!
+        let oversized = URL(string: "https://i.pinimg.com/736x/ab/cd/ef/abcdef03.png")!
+        let redirected = URL(string: "https://i.pinimg.com/736x/ab/cd/ef/abcdef04.png")!
+        let fallback = try makePNG(width: 53, height: 71)
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+
+        func reset() async throws {
+            store.clearAll()
+            try await eventually { store.canInstallUpdate }
+            try check(store.browserImportActivity == nil && store.browserImportNotice == nil, "Clear removes import feedback")
+        }
+        func expectImage(_ bytes: Data, source: URL?) async throws {
+            try await eventually { !store.hasPendingImports }
+            let entry = store.entries.first
+            try check(store.entries.count == 1 && entry?.kind == .ownedImage && entry?.sourceURL == source,
+                      "one attributed image committed per drop")
+            try check(try Data(contentsOf: entry!.url) == bytes, "import kept the expected actual photo bytes")
+        }
+
+        let pinAndRaster = NSPasteboardItem()
+        pinAndRaster.setString(first.absoluteString, forType: .URL)
+        pinAndRaster.setData(fallback, forType: .png)
+        try check(board.writeObjects([pinAndRaster]), "pin+image fixture written")
+        try check(store.stageBrowserDrop(BrowserDropPayload.read(board)), "pin with raster admitted")
+        board.clearContents()
+        try await expectImage(fallback, source: first)
+        try check(store.browserImportNotice == .addedDroppedImage, "failed pin uses the image captured before the pasteboard changed")
+        try await reset()
+
+        try check(store.stageBrowserDrop([.pinterest(withMetadata, fallback: .data(fallback))]), "public pin admitted with fallback")
+        try await expectImage(remotePNG, source: withMetadata)
+        try check(store.browserImportNotice == nil, "remote original wins without reporting fallback")
+        try check(FixtureProtocol.requestedPaths.suffix(2).elementsEqual([withMetadata.path, "/originals/ab/cd/ef/abcdef01.png"]), "public lookup followed by original, without a third transfer")
+        try await reset()
+
+        for url in [cdn, oversized, redirected] {
+            let photo = NSPasteboardItem()
+            photo.setString(url.absoluteString, forType: .URL)
+            photo.setData(fallback, forType: .png)
+            try check(board.writeObjects([photo]), "Pinterest CDN fixture written")
+            try check(store.stageBrowserDrop(BrowserDropPayload.read(board)), "CDN image admitted with embedded raster")
+            board.clearContents()
+            try await expectImage(fallback, source: url)
+            try check(store.browserImportNotice == .addedDroppedImage, "both failed CDN variants leave raster fallback eligible")
+            try check(FixtureProtocol.requestedPaths.suffix(2).elementsEqual([PinterestImageResolver.candidates(for: url)[0].path, url.path]), "original and supplied variant attempted exactly once before fallback")
+            // Repeating the same captured bytes must not create a second card.
+            _ = store.stageBrowserDrop([.pinterest(url, fallback: .data(fallback))])
+            try await expectImage(fallback, source: url)
+            try check(store.statusMessage == "Already on Shelf.", "fallback keeps ordinary image digest deduplication")
+            try await reset()
+        }
+
+        try check(!FixtureProtocol.requestedPaths.contains("/redirected-photo.png"), "Pinterest never follows a redirect to another host")
+
+        // A neighboring item must not serve as this pin's fallback. Its later
+        // successful commit must not overwrite the pin's result either.
+        let pinOnly = NSPasteboardItem()
+        pinOnly.setString(first.absoluteString, forType: .URL)
+        let sibling = NSPasteboardItem()
+        sibling.setData(fallback, forType: .png)
+        try check(board.writeObjects([pinOnly, sibling]), "mixed browser fixture written")
+        try check(store.stageBrowserDrop(BrowserDropPayload.read(board)), "mixed pin and independent raster admitted")
+        board.clearContents()
+        try await expectImage(fallback, source: nil)
+        try check(store.browserImportNotice == .failed(.noPublicPhoto), "a later successful item leaves the earlier error readable")
+        try await reset()
+
+        for (url, type) in [(denied, BrowserImportIssue.accessDenied), (offline, .network), (oversized, .tooLarge), (redirected, .unsafeRedirect)] {
+            _ = store.stageBrowserDrop([.pinterest(url, fallback: .data(Data([0])))])
+            try await eventually { store.canInstallUpdate }
+            try check(store.browserImportNotice == .failed(type), "invalid fallback preserves the underlying actionable failure")
+            try await reset()
+        }
+
+        let provider = RasterProvider(fallback)
+        let deferred = NSPasteboardItem()
+        deferred.setDataProvider(provider, forTypes: [.png])
+        let waiting = BrowserDropPayload.pinterest(slow)
+        _ = store.stageBrowserDrop([waiting, waiting, waiting, waiting])
+        try check(!store.stageBrowserDrop([.pinterest(first, fallback: .pasteboard(deferred, .png))]) && provider.reads == 0,
+                  "fifth job rejected before requesting native raster data")
+        try await reset()
+
+        let fullBudget = Data(repeating: 0, count: Int(OwnedArtifactStore.imageLimit))
+        _ = store.stageBrowserDrop([.pinterest(slow, fallback: .data(fullBudget)), .pinterest(first, fallback: .pasteboard(deferred, .png))])
+        try check(provider.reads == 0, "queued fallback bytes cannot exceed the aggregate budget")
+        try await eventually { FixtureProtocol.requestedPaths.last == slow.path }
+        try await reset()
+        try check(store.entries.isEmpty, "Clear during pin lookup cannot stage a late raster")
+
+        _ = store.stageBrowserDrop([.pinterest(first, fallback: .data(fullBudget + Data([0])))])
+        try await eventually { store.canInstallUpdate }
+        try check(store.browserImportNotice == .failed(.noPublicPhoto), "over-limit raster does not block or replace pin lookup")
+        try await reset()
+
+        var clearedDuringFallback = false
+        let observe = store.$browserImportActivity.sink { activity in
+            guard activity == .usingDroppedImage else { return }
+            // A button event runs on a separate main-actor turn, not inside willSet.
+            Task { @MainActor in
+                clearedDuringFallback = store.hasPendingImports && store.entries.isEmpty
+                store.clearAll()
+            }
+        }
+        defer { observe.cancel() }
+        _ = store.stageBrowserDrop([.pinterest(first, fallback: .data(fallback))])
+        try await eventually { clearedDuringFallback && store.canInstallUpdate }
+        try check(store.entries.isEmpty && store.browserImportNotice == nil, "Clear during raster fallback prevents late publication")
+        print("PASS: Pinterest original and same-drop raster fallback, ordered failure feedback, admission, dedupe and Clear")
     }
 
     private static func checkCapacity(store: ShelfStore, directory: URL) async throws {
@@ -399,16 +664,38 @@ enum BrowserChecks {
         delegate.applicationDidFinishLaunching(Notification(name: NSApplication.didFinishLaunchingNotification))
         defer { delegate.applicationWillTerminate(Notification(name: NSApplication.willTerminateNotification)) }
         guard let item = delegate.menuForValidation?.items.first(where: { $0.title == "Enable Shelf" }), let action = item.action else { throw Failure(message: "Enable Shelf native menu action missing") }
-        guard let toggle = item.view?.subviews.compactMap({ $0 as? NSSwitch }).first else { throw Failure(message: "native switch missing from status menu") }
-        try check(toggle.state == .on, "menu switch starts on")
+        guard let header = item.view, let toggle = header.subviews.compactMap({ $0 as? NSSwitch }).first,
+              let label = header.subviews.compactMap({ $0 as? NSTextField }).first else {
+            throw Failure(message: "native switch and label missing from status menu")
+        }
+        let initialSize = header.frame.size
+        try check(initialSize.width > 0 && initialSize.height < 50 && header.subviews.count == 2, "menu header uses a compact one-line layout")
+        try check(toggle.state == .on && label.stringValue == "Shelf is on", "menu switch starts on")
         NSApp.sendAction(toggle.action!, to: toggle.target, from: toggle)
-        try check(toggle.state == .off, "switch displays paused state")
+        header.layoutSubtreeIfNeeded()
+        try check(toggle.state == .off && label.stringValue == "Shelf is paused", "switch displays paused state")
+        try check(header.frame.size == initialSize && label.frame.maxX < toggle.frame.minX && label.frame.width >= label.intrinsicContentSize.width,
+                  "paused title fits without resizing the header")
         try check(delegate.menuBarIsVisible && !delegate.shortcutIsRegistered && !store.canHideMenuBar, "Pause keeps manual menu access and reports actual shortcut unavailability")
         try check(store.entries == original, "Pause preserves cards")
         NSApp.sendAction(action, to: item.target, from: item)
         for key in ["Shelf.shakeEnabled", "Shelf.hotkeyEnabled", "Shelf.menuBarVisible"] {
             try check(NSDictionary(dictionary: defaults.dictionaryRepresentation()).object(forKey: key) as? NSObject == NSDictionary(dictionary: saved).object(forKey: key) as? NSObject, "Pause/resume preserves \(key)")
         }
-        print("PASS: native Pause menu preserves deck and saved trigger preferences")
+        print("PASS: compact native Pause menu preserves deck and saved trigger preferences")
+
+        // Change appearance in this test process only. AppKit delivers the same
+        // effective-appearance observation used by the running app.
+        let originalAppearance = NSApp.appearance
+        defer { NSApp.appearance = originalAppearance }
+        store.appearancePreference = .system
+        NSApp.appearance = NSAppearance(named: .aqua)
+        try await eventually { store.theme == .light }
+        NSApp.appearance = NSAppearance(named: .darkAqua)
+        try await eventually { store.theme == .dark }
+        NSApp.appearance = NSAppearance(named: .aqua)
+        try await eventually { store.theme == .light }
+        try check(store.entries == original, "AppKit appearance changes preserve staged entries")
+        print("PASS: live AppKit appearance observation updates the System palette")
     }
 }

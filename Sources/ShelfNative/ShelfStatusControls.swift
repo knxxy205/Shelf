@@ -4,31 +4,39 @@ import AppKit
 @MainActor
 final class ShelfStatusControls: NSView {
     let toggle = NSSwitch()
-    private let title = NSTextField(labelWithString: "Shelf is on")
-    private let detail = NSTextField(labelWithString: "Uses your saved preferences")
+    private static let enabledTitle = "Shelf is on"
+    private static let pausedTitle = "Shelf is paused"
+    private let title = NSTextField(labelWithString: ShelfStatusControls.enabledTitle)
 
     init(target: AnyObject, action: Selector) {
-        super.init(frame: NSRect(x: 0, y: 0, width: 260, height: 66))
-        title.font = .systemFont(ofSize: 13, weight: .semibold)
-        detail.font = .systemFont(ofSize: 11)
-        detail.textColor = .secondaryLabelColor
+        super.init(frame: .zero)
+        let font = NSFont.systemFont(ofSize: 13, weight: .semibold)
+        let leading: CGFloat = 22
+        let trailing: CGFloat = 14
+        let spacing: CGFloat = 16
+        title.font = font
         toggle.target = target
         toggle.action = action
         toggle.setAccessibilityLabel("Enable Shelf")
         toggle.setAccessibilityHelp("Pause shake and shortcut. Open Shelf stays available.")
-        for view in [title, detail, toggle] {
+        let enabledWidth = title.intrinsicContentSize.width
+        title.stringValue = Self.pausedTitle
+        let titleWidth = max(enabledWidth, title.intrinsicContentSize.width)
+        title.stringValue = Self.enabledTitle
+        let switchSize = toggle.intrinsicContentSize
+        frame.size = NSSize(width: ceil(titleWidth) + leading + spacing + switchSize.width + trailing,
+                            height: max(title.intrinsicContentSize.height, switchSize.height) + 12)
+        autoresizingMask = [.width]
+        for view in [title, toggle] {
             view.translatesAutoresizingMaskIntoConstraints = false
             addSubview(view)
         }
         NSLayoutConstraint.activate([
-            title.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 16),
-            title.topAnchor.constraint(equalTo: topAnchor, constant: 12),
-            detail.leadingAnchor.constraint(equalTo: title.leadingAnchor),
-            detail.topAnchor.constraint(equalTo: title.bottomAnchor, constant: 4),
-            toggle.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -14),
+            title.leadingAnchor.constraint(equalTo: leadingAnchor, constant: leading),
+            title.centerYAnchor.constraint(equalTo: centerYAnchor),
+            toggle.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -trailing),
             toggle.centerYAnchor.constraint(equalTo: centerYAnchor),
-            title.trailingAnchor.constraint(lessThanOrEqualTo: toggle.leadingAnchor, constant: -12),
-            detail.trailingAnchor.constraint(lessThanOrEqualTo: toggle.leadingAnchor, constant: -8)
+            title.trailingAnchor.constraint(lessThanOrEqualTo: toggle.leadingAnchor, constant: -spacing)
         ])
     }
 
@@ -36,7 +44,6 @@ final class ShelfStatusControls: NSView {
 
     func update(paused: Bool) {
         toggle.state = paused ? .off : .on
-        title.stringValue = paused ? "Shelf is paused" : "Shelf is on"
-        detail.stringValue = paused ? "Open manually anytime" : "Uses your saved preferences"
+        title.stringValue = paused ? Self.pausedTitle : Self.enabledTitle
     }
 }

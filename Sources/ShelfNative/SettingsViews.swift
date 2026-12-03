@@ -72,14 +72,14 @@ struct SettingsRootView: View {
                 }
                 Divider()
                 Toggle(isOn: $store.showFilePreviews) {
-                    SettingLabel("File thumbnails", detail: "Show a preview of the front file when available. Turn off to use file icons.")
+                    SettingLabel("File thumbnails", detail: "Show previews on the front and two photo cards behind it, plus visible browser photos in Shelf Items.")
                 }
             }
-            SettingsGroup("Finder gesture", theme: store.theme) {
+            SettingsGroup("Drag gesture", theme: store.theme) {
                 Toggle(isOn: $store.shakeEnabled) {
                     SettingLabel("Shake to open Shelf", detail: store.shakeEnabled && !store.shakeMonitoring
                         ? "Monitoring is stopped. Check Enable Shelf in the menu bar; Open Shelf remains available."
-                        : "Drag a file in Finder, then shake it left and right with your mouse or trackpad.")
+                        : "Shake while dragging a file in Finder, or a link or photo from a browser that provides a compatible drag format.")
                 }
                 Divider()
                 Picker("Sensitivity", selection: $store.shakeSensitivity) {
@@ -119,40 +119,20 @@ struct SettingsRootView: View {
 
     private var appearance: some View {
         VStack(alignment: .leading, spacing: 19) {
-            SettingsHeading("Appearance", detail: "Choose the color of Shelf, Settings, and onboarding.")
-            HStack(spacing: 12) {
-                ForEach(ShelfTheme.allCases, id: \.self) { theme in
-                    themeChoice(theme)
+            SettingsHeading("Appearance", detail: "System follows the appearance set in macOS.")
+            SettingsGroup("Theme", theme: store.theme) {
+                Picker("Theme", selection: $store.appearancePreference) {
+                    Text("System").tag(ShelfAppearancePreference.system)
+                    Text("Light").tag(ShelfAppearancePreference.light)
+                    Text("Dark").tag(ShelfAppearancePreference.dark)
                 }
+                .pickerStyle(.segmented)
+                .labelsHidden()
             }
+            AppearancePreview(theme: store.theme)
+                .frame(height: 210)
+                .accessibilityHidden(true)
         }
-    }
-
-    private func themeChoice(_ theme: ShelfTheme) -> some View {
-        let selected = theme == store.theme
-        return Button { store.theme = theme } label: {
-            VStack(alignment: .leading, spacing: 14) {
-                AppearancePreview(theme: theme)
-                    .frame(height: 155)
-                    .accessibilityHidden(true)
-                HStack {
-                    Label(theme.title, systemImage: theme == .dark ? "moon" : "sun.max")
-                        .font(.system(size: 13, weight: .semibold))
-                    Spacer()
-                    Image(systemName: selected ? "checkmark.circle.fill" : "circle")
-                        .foregroundStyle(selected ? Color.accentColor : .secondary)
-                        .accessibilityHidden(true)
-                }
-                .padding(.horizontal, 3)
-            }
-            .padding(10)
-            .frame(maxWidth: .infinity)
-            .background(store.theme.surface, in: RoundedRectangle(cornerRadius: 11))
-            .overlay { RoundedRectangle(cornerRadius: 11).strokeBorder(selected ? Color.accentColor : store.theme.divider, lineWidth: selected ? 1.5 : 1) }
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
     private var about: some View {
@@ -164,6 +144,17 @@ struct SettingsRootView: View {
                 VStack(alignment: .leading, spacing: 5) {
                     Text("Shelf").font(.system(size: 27, weight: .bold))
                     Text(versionLabel).font(.callout).foregroundStyle(.secondary)
+                }
+            }
+            if appVersion == "0.1.6" {
+                SettingsGroup("What’s New in 0.1.6", theme: store.theme) {
+                    helpRow("Shelf Items and cards", "The front card fits the whole image. Photo cards behind it use the same layout with a cropped preview that fills the photo area. Visible browser photos also get thumbnails in Shelf Items.", symbol: "photo.on.rectangle")
+                    Divider()
+                    helpRow("Drag gesture", "Shake to open Shelf on compatible browser drags. Shelf recognizes standard web links, images, and Safari’s link format.", symbol: "cursorarrow.motionlines")
+                    Divider()
+                    helpRow("Photo imports", "Shelf tries the best available public Pinterest photo first, then uses the image supplied with the same drag if available. Import messages explain what to try when a photo can’t be added.", symbol: "tray.and.arrow.down")
+                    Divider()
+                    helpRow("Appearance and menu bar", "System follows macOS appearance. The menu bar switch now shows Shelf’s status on one line.", symbol: "circle.lefthalf.filled")
                 }
             }
             updateSettings
@@ -183,8 +174,12 @@ struct SettingsRootView: View {
         }
     }
 
+    private var appVersion: String? {
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
+    }
+
     private var versionLabel: String {
-        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
+        let version = appVersion
         let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String
         if let version, let build { return "Version \(version) (\(build))" }
         return version.map { "Version \($0)" } ?? "Development build"
