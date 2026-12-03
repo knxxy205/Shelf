@@ -105,7 +105,21 @@ Delivery to Paseo Workspace and AI CMD remains unverified. Native fixture checks
 
 ## Verify downloads
 
-The release includes `SHA256SUMS.txt`. Run `shasum -a 256` on the downloaded DMG or ZIP and compare the matching filename with that file. Sparkle independently validates the signed update archive before installation.
+The release includes [SHA256SUMS.txt](https://github.com/knxxy205/Shelf/releases/download/v0.1.6/SHA256SUMS.txt). Run `shasum -a 256` on the downloaded DMG or ZIP and compare the matching filename with that file. Sparkle independently validates the signed update archive before installation.
+
+For the 0.1.6 Universal DMG:
+
+```bash
+shasum -a 256 Shelf-0.1.6-universal.dmg
+```
+
+Expected SHA-256:
+
+```text
+93cbdfaaa3fee03c2022715102cc818f71d332e4f114915f87d63889937920e5
+```
+
+See [CHANGELOG.md](CHANGELOG.md) for the feature history and each [GitHub release](https://github.com/knxxy205/Shelf/releases) for its installation notes.
 
 ## Build from source
 
