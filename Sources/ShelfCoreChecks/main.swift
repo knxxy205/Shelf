@@ -8,11 +8,12 @@ enum ShelfCoreChecks {
         checkUndoMergeAndExpiry()
         checkOutboundSnapshots()
         checkCapacityDuringUndo()
+        checkBrowserLedger()
         checkPanelPlacement()
         checkShakeClassification()
         checkShakeDragGate()
         checkNativeShakeEventOrdering()
-        print("ShelfCoreChecks: 8 checks passed")
+        print("ShelfCoreChecks: 9 checks passed")
     }
 
     static func checkAddAndDeduplicate() {
@@ -63,6 +64,35 @@ enum ShelfCoreChecks {
         _ = ledger.remove(ids: Set(ledger.entries.map(\.id)))
         let result = ledger.add([entry("cap-c")])
         expect(result.rejected == 1 && ledger.entries.isEmpty, "undo references reserve capacity")
+    }
+
+    static func checkBrowserLedger() {
+        var ledger = ShelfLedger(capacity: 3)
+        let local = entry("original")
+        let url = ShelfLedger.validWebURL(URL(string: "https://EXAMPLE.com/p?q=1#section")!)!
+        let link = ShelfEntry(url: url, identityKey: "web:\(url.absoluteString)", kind: .webLink)
+        let duplicate = ShelfEntry(url: url, identityKey: link.identityKey, kind: .webLink)
+        let invalid = ShelfEntry(url: URL(string: "javascript:alert(1)")!, kind: .webLink)
+        let result = ledger.add([local, link, duplicate, invalid])
+        expect(result.added == 2 && result.duplicates == 1 && result.rejected == 1, "browser link validation and conservative identity")
+        let mixed = ledger.beginOutbound(entryIDs: ledger.entries.map(\.id))!
+        expect(mixed.copyOnly, "one AppKit operation means mixed deck is copy-only")
+        expect(ledger.finishOutbound(sessionID: mixed.sessionID, acceptedMove: true).isEmpty && ledger.entries.count == 2,
+               "unexpected move result cannot retire mixed deck")
+        let original = ledger.beginOutbound(entryIDs: [local.id])!
+        expect(!original.copyOnly && ledger.finishOutbound(sessionID: original.sessionID, acceptedMove: true).count == 1,
+               "selected original remains move-only in mixed deck")
+        let cancelledLink = ledger.beginOutbound(entryIDs: [link.id])!
+        expect(ledger.finishOutbound(sessionID: cancelledLink.sessionID, acceptedMove: false).isEmpty && ledger.entries.count == 1,
+               "cancelled link drag retains its card")
+        let copiedLink = ledger.beginOutbound(entryIDs: [link.id])!
+        let later = entry("added-during-drag")
+        _ = ledger.add([later])
+        expect(ledger.finishOutbound(sessionID: copiedLink.sessionID, acceptedMove: false, acceptedCopy: true).map(\.id) == [link.id],
+               "accepted link copy retires exactly the delivered snapshot")
+        expect(ledger.entries.map(\.id) == [later.id], "a later drop remains after accepted copy")
+        expect(ledger.finishOutbound(sessionID: copiedLink.sessionID, acceptedMove: false, acceptedCopy: true).isEmpty, "duplicate copy result is harmless")
+        expect(ShelfLedger.validWebURL(URL(string: "file:///tmp/a")!) == nil, "web validation does not accept a local URL")
     }
 
     static func checkPanelPlacement() {

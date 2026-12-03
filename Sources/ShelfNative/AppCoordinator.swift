@@ -5,10 +5,28 @@ import ShelfCore
 import SwiftUI
 
 @MainActor
-public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
-    private let store = ShelfStore()
+public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelegate {
+    private let store: ShelfStore
+
+    public override init() {
+        store = ShelfStore()
+        super.init()
+    }
+
+    package init(store: ShelfStore) {
+        self.store = store
+        super.init()
+    }
+
+    package var menuForValidation: NSMenu? { statusItem?.menu }
+    package var menuBarIsVisible: Bool { statusItem?.isVisible == true }
+    package var shortcutIsRegistered: Bool { hotKey != nil }
     private let panelLog = Logger(subsystem: "app.shelf.mac", category: "panel")
     private var statusItem: NSStatusItem?
+    private var isPaused = false
+    private lazy var updates = UpdateController(store: store)
+    private weak var updateMenuItem: NSMenuItem?
+    private weak var enableMenuItem: NSMenuItem?
     private var shelfPanel: ShelfPanel?
     private var manuallyPlaced = false
     private var panelDragStart: NSPoint?
@@ -18,29 +36,51 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
     private var hotKey: HotKeyRegistration?
     private var nextHotKeyID: UInt32 = 0
     private lazy var shakeMonitor = ShakeMonitor { [weak self] in
-        guard let self else { return false }
+        guard let self, !self.isPaused else { return false }
         self.showPanel(nearPointer: true)
         return self.shelfPanel?.isVisible == true
     }
 
     public func applicationDidFinishLaunching(_ notification: Notification) {
+        updates.isUIReady = { [weak self] in
+            guard let self else { return false }
+            return self.store.onboardingCompleted && self.onboardingWindow == nil && !self.store.isRecordingShortcut
+        }
+        updates.onPresent = { [weak self] in
+            self?.shelfPanel?.orderOut(nil)
+            self?.store.hideDidOccur()
+            NSApp.setActivationPolicy(.regular)
+            NSApp.activate(ignoringOtherApps: true)
+        }
+        updates.onDismiss = { [weak self] in
+            guard let self, self.settingsWindow?.isVisible != true, self.onboardingWindow == nil else { return }
+            NSApp.setActivationPolicy(.accessory)
+        }
+        updates.onChange = { [weak self] in self?.updateUpdateMenu() }
+        store.onUpdateReadinessChange = { [weak self] in self?.updates.readinessDidChange() }
         installMenuBarItem()
         store.onShakePreferenceChange = { [weak self] in self?.updateShakeMonitor() }
         store.onShortcutPreferenceChange = { [weak self] in self?.updateHotKey() }
         store.onShortcutReplacement = { [weak self] shortcut in self?.registerHotKey(shortcut) == true }
         store.onThemeChange = { [weak self] theme in self?.applyTheme(theme) }
         updateHotKey()
-        shakeMonitor.shouldSample = { [weak self] in self?.shelfPanel?.isVisible != true }
-        updateShakeMonitor()
-        store.onMenuBarVisibilityChange = { [weak self] isVisible in
-            self?.statusItem?.isVisible = isVisible
+        shakeMonitor.shouldSample = { [weak self] in
+            guard let self, !self.isPaused else { return false }
+            return self.shelfPanel?.isVisible != true
         }
-        statusItem?.isVisible = store.menuBarVisible
+        updateShakeMonitor()
+        store.onMenuBarVisibilityChange = { [weak self] _ in self?.updateMenuBarVisibility() }
+        updateMenuBarVisibility()
         if store.onboardingCompleted {
             NSApp.setActivationPolicy(.accessory)
+            updates.startIfReady()
         } else {
             showOnboarding()
         }
+    }
+
+    public func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        updates.terminationReply()
     }
 
     public func applicationWillTerminate(_ notification: Notification) {
@@ -48,7 +88,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         hotKey = nil
         shakeMonitor.stop()
         shelfPanel?.orderOut(nil)
-        store.hideDidOccur()
+        store.shutdown()
     }
 
     public func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -61,9 +101,23 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         item.button?.image = NSImage(systemSymbolName: "tray.2.fill", accessibilityDescription: "Shelf")
         item.button?.toolTip = "Shelf"
         let menu = NSMenu()
+        menu.delegate = self
+        menu.autoenablesItems = false
+        let enableItem = NSMenuItem(title: "Enable Shelf", action: #selector(toggleEnabled), keyEquivalent: "")
+        let controls = ShelfStatusControls(target: self, action: #selector(toggleEnabled))
+        enableItem.view = controls
+        controls.update(paused: isPaused)
+        enableItem.state = .on
+        enableItem.toolTip = "Turn automatic opening on or off. You can always use Open Shelf."
+        menu.addItem(enableItem)
+        enableMenuItem = enableItem
+        menu.addItem(.separator())
         menu.addItem(NSMenuItem(title: "Open Shelf", action: #selector(openShelf), keyEquivalent: ""))
         menu.addItem(NSMenuItem(title: "Settings…", action: #selector(openSettings), keyEquivalent: ","))
         menu.addItem(NSMenuItem(title: "About Shelf", action: #selector(openAbout), keyEquivalent: ""))
+        let updateItem = NSMenuItem(title: "Check for Updates…", action: #selector(checkForUpdates), keyEquivalent: "")
+        menu.addItem(updateItem)
+        updateMenuItem = updateItem
         menu.addItem(.separator())
         menu.addItem(NSMenuItem(title: "Quit Shelf", action: #selector(quitShelf), keyEquivalent: "q"))
         menu.items.forEach { $0.target = self }
@@ -71,7 +125,43 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         statusItem = item
     }
 
+    public func menuNeedsUpdate(_ menu: NSMenu) {
+        updateUpdateMenu()
+        enableMenuItem?.state = isPaused ? .off : .on
+        (enableMenuItem?.view as? ShelfStatusControls)?.update(paused: isPaused)
+    }
+
+    private func updateUpdateMenu() {
+        updateMenuItem?.isEnabled = updates.canCheck
+        updateMenuItem?.title = updates.updateAvailable ? "Update Available…" : "Check for Updates…"
+        updateMenuItem?.toolTip = updates.status
+    }
+
+    private func updateMenuBarVisibility() {
+        // Pause must leave a way back, without overwriting the saved visibility.
+        statusItem?.isVisible = isPaused || store.menuBarVisible
+        statusItem?.button?.toolTip = isPaused ? "Shelf — Paused" : "Shelf"
+    }
+
+    @objc private func toggleEnabled() {
+        isPaused.toggle()
+        if isPaused {
+            hotKey?.invalidate()
+            hotKey = nil
+            store.updateShortcutAvailability(false, preserveMenuVisibilityPreference: true)
+            shakeMonitor.stop()
+            store.updateShakeAvailability(false)
+        } else {
+            updateHotKey()
+            updateShakeMonitor()
+        }
+        enableMenuItem?.state = isPaused ? .off : .on
+        (enableMenuItem?.view as? ShelfStatusControls)?.update(paused: isPaused)
+        updateMenuBarVisibility()
+    }
+
     private func updateHotKey() {
+        guard !isPaused else { return }
         if store.hotkeyEnabled {
             if hotKey == nil {
                 _ = registerHotKey(store.shortcut)
@@ -84,11 +174,11 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
     }
 
     private func registerHotKey(_ shortcut: ShelfShortcut) -> Bool {
-        guard store.hotkeyEnabled else { return false }
+        guard store.hotkeyEnabled, !isPaused else { return false }
         if hotKey != nil, store.shortcut.matches(shortcut) { return true }
         nextHotKeyID &+= 1
         guard let replacement = HotKeyRegistration(shortcut: shortcut, id: nextHotKeyID, action: { [weak self] in
-            guard let self, !self.store.isRecordingShortcut else { return }
+            guard let self, !self.isPaused, !self.store.isRecordingShortcut else { return }
             self.togglePanel()
         }) else { return false }
         hotKey?.invalidate()
@@ -106,7 +196,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
     }
 
     private func updateShakeMonitor() {
-        if store.shakeEnabled {
+        if store.shakeEnabled, !isPaused {
             store.updateShakeAvailability(shakeMonitor.start(sensitivity: store.shakeSensitivity))
         } else {
             shakeMonitor.stop()
@@ -118,6 +208,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
     @objc private func openSettings() { showSettings() }
     @objc private func openAbout() { showSettings(section: .about) }
     @objc private func quitShelf() { NSApp.terminate(nil) }
+    @objc private func checkForUpdates() { updates.checkForUpdates() }
 
     private func showPanel(nearPointer: Bool = false) {
         if shelfPanel?.isVisible == true { return }
@@ -135,6 +226,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
             let dropReceiver = DropReceiverView(frame: NSRect(x: 0, y: 0, width: 261, height: 326))
             dropReceiver.onHover = { [weak store] in store?.setDropTargeted($0) }
             dropReceiver.onDrop = { [weak store] in store?.stageDrop($0) == true }
+            dropReceiver.onBrowserDrop = { [weak store] in store?.stageBrowserDrop($0) == true }
             let host = NSHostingView(rootView: ShelfPanelView(
                 store: store,
                 onOpenSettings: { [weak self] in self?.showSettings() },
@@ -199,7 +291,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
             window.appearance = store.theme.windowAppearance
             window.backgroundColor = store.theme.windowColor
             window.isReleasedWhenClosed = false
-            let hostingView = NSHostingView(rootView: SettingsRootView(store: store, launchAtLogin: launchAtLogin))
+            let hostingView = NSHostingView(rootView: SettingsRootView(store: store, launchAtLogin: launchAtLogin, updates: updates))
             hostingView.sizingOptions = []
             window.contentView = hostingView
             window.setFrame(frame, display: false)
@@ -258,6 +350,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         if window === onboardingWindow {
             store.markOnboardingCompleted()
             onboardingWindow = nil
+            updates.startIfReady()
+            updates.readinessDidChange()
         }
         if window === settingsWindow {
             store.isRecordingShortcut = false
