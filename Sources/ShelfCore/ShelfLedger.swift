@@ -1,6 +1,10 @@
 import Foundation
 
+public enum ShelfEntryKind: String, Sendable, Hashable { case local, webLink, ownedImage }
+
 public struct ShelfEntry: Identifiable, Hashable, Sendable {
+    public let kind: ShelfEntryKind
+    public let sourceURL: URL?
     public let id: UUID
     public let url: URL
     public let identityKey: String
@@ -14,8 +18,12 @@ public struct ShelfEntry: Identifiable, Hashable, Sendable {
         identityKey: String? = nil,
         displayName: String? = nil,
         isDirectory: Bool = false,
-        byteCount: Int64? = nil
+        byteCount: Int64? = nil,
+        kind: ShelfEntryKind = .local,
+        sourceURL: URL? = nil
     ) {
+        self.kind = kind
+        self.sourceURL = sourceURL
         self.id = id
         self.url = url
         self.identityKey = identityKey ?? url.standardizedFileURL.absoluteString
@@ -36,6 +44,7 @@ public struct OutboundSnapshot: Sendable {
     public let sessionID: UUID
     public let entryIDs: [UUID]
     public let identityKeys: [String]
+    public let copyOnly: Bool
 }
 
 public struct AddResult: Equatable, Sendable {
@@ -67,10 +76,21 @@ public struct ShelfLedger: Sendable {
         return entries.first
     }
 
-    public var retainedReferenceCount: Int {
+    public var retainedIdentityKeys: Set<String> {
         var keys = Set(entries.map(\.identityKey))
         if let undoSnapshot { keys.formUnion(undoSnapshot.entries.map(\.identityKey)) }
-        return keys.count
+        return keys
+    }
+
+    public var retainedReferenceCount: Int { retainedIdentityKeys.count }
+
+    public static func validWebURL(_ url: URL) -> URL? {
+        guard var parts = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              let scheme = parts.scheme?.lowercased(), ["http", "https"].contains(scheme),
+              let host = parts.host, !host.isEmpty, parts.user == nil, parts.password == nil else { return nil }
+        parts.scheme = scheme
+        parts.host = host.lowercased()
+        return parts.url
     }
 
     @discardableResult
@@ -80,7 +100,7 @@ public struct ShelfLedger: Sendable {
         if let undoSnapshot { knownKeys.formUnion(undoSnapshot.entries.map(\.identityKey)) }
 
         for entry in incoming {
-            guard entry.url.isFileURL else {
+            guard entry.kind == .webLink ? Self.validWebURL(entry.url) != nil : entry.url.isFileURL else {
                 result.rejected += 1
                 continue
             }
@@ -166,16 +186,17 @@ public struct ShelfLedger: Sendable {
         let snapshot = OutboundSnapshot(
             sessionID: UUID(),
             entryIDs: selected.map(\.id),
-            identityKeys: selected.map(\.identityKey)
+            identityKeys: selected.map(\.identityKey),
+            copyOnly: selected.contains { $0.kind != .local }
         )
         activeOutbound[snapshot.sessionID] = snapshot
         return snapshot
     }
 
     @discardableResult
-    public mutating func finishOutbound(sessionID: UUID, acceptedMove: Bool) -> [ShelfEntry] {
+    public mutating func finishOutbound(sessionID: UUID, acceptedMove: Bool, acceptedCopy: Bool = false) -> [ShelfEntry] {
         guard let snapshot = activeOutbound.removeValue(forKey: sessionID) else { return [] }
-        guard acceptedMove else { return [] }
+        guard snapshot.copyOnly ? acceptedCopy : acceptedMove else { return [] }
         let ids = Set(snapshot.entryIDs)
         let retired = entries.filter { ids.contains($0.id) }
         entries.removeAll { ids.contains($0.id) }

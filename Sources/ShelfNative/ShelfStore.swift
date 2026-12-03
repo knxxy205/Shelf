@@ -9,6 +9,7 @@ public final class ShelfStore: ObservableObject {
     @Published public private(set) var entries: [ShelfEntry] = []
     @Published public private(set) var undoMessage: String?
     @Published public private(set) var isDropTargeted = false
+    @Published package private(set) var hasPendingImports = false
     @Published package private(set) var dropFeedbackID: UUID?
     @Published public private(set) var selectedEntryID: UUID?
     @Published public var theme: ShelfTheme {
@@ -44,9 +45,9 @@ public final class ShelfStore: ObservableObject {
     @Published public private(set) var canHideMenuBar = false
     var onMenuBarVisibilityChange: ((Bool) -> Void)?
 
-    func updateShortcutAvailability(_ isRegistered: Bool) {
+    func updateShortcutAvailability(_ isRegistered: Bool, preserveMenuVisibilityPreference: Bool = false) {
         canHideMenuBar = isRegistered
-        if !isRegistered && !menuBarVisible { menuBarVisible = true }
+        if !isRegistered && !preserveMenuVisibilityPreference && !menuBarVisible { menuBarVisible = true }
     }
     @Published public var hideWhenEmpty: Bool { didSet { defaults.set(hideWhenEmpty, forKey: Keys.hideWhenEmpty) } }
     @Published public var hotkeyEnabled: Bool {
@@ -97,6 +98,58 @@ public final class ShelfStore: ObservableObject {
     private let metadataQueue = DispatchQueue(label: "app.shelf.mac.file-metadata", qos: .utility)
     private var pendingFileCount = 0
     private var dropGeneration = 0
+    private struct Reservation {
+        let id: UUID
+        let generation: Int
+        let cost: Int
+        let requested: Int
+        var duplicates = 0
+        var localURLs: Set<URL> = []
+        var result: [(ShelfEntry, ShelfFileAccess?, OwnedArtifact?)]?
+        let completion: (@MainActor @Sendable (AddResult) -> Void)?
+    }
+    private var reservations: [Reservation] = []
+    private var browserQueue: [(UUID, BrowserDropPayload, URL?)] = []
+    private var browserTask: Task<Void, Never>?
+    private var browserActiveID: UUID?
+    private var unresolvedPromises: [UUID: PromiseReceipt] = [:]
+    private var promiseQuarantines: [UUID: URL] = [:]
+    private var pendingPromiseCleanup = 0
+    private lazy var promiseQueue: OperationQueue = {
+        let queue = OperationQueue(); queue.maxConcurrentOperationCount = 1; queue.qualityOfService = .utility; return queue
+    }()
+    package var artifactBaseForValidation: URL?
+    package var cleanOrphansForValidation = true
+    package var downloadConfigurationForValidation: URLSessionConfiguration?
+    private var artifacts: OwnedArtifactStore?
+    private var browserService: BrowserImportService?
+    private var ownedEntries: [UUID: OwnedArtifact] = [:]
+    private var outboundArtifacts: [UUID: [UUID: OwnedArtifact]] = [:]
+    private var outboundCopy: Set<UUID> = []
+    package var acceptsNewWork = true { didSet { notifyReadiness() } }
+    package var onUpdateReadinessChange: (() -> Void)?
+    private func notifyReadiness() {
+        let pending = !reservations.isEmpty || pendingFileCount > 0 || !browserQueue.isEmpty || browserActiveID != nil || browserTask != nil
+        if hasPendingImports != pending { hasPendingImports = pending }
+        onUpdateReadinessChange?()
+    }
+    package var canInstallUpdate: Bool {
+        ledger.entries.isEmpty && ledger.undoSnapshot == nil && reservations.isEmpty && pendingFileCount == 0
+        && browserActiveID == nil && browserTask == nil && browserQueue.isEmpty && unresolvedPromises.isEmpty && pendingPromiseCleanup == 0
+        && ledger.activeOutbound.isEmpty && outboundAccess.isEmpty && outboundArtifacts.isEmpty && !isDropTargeted && !thumbnailService.hasWork && artifacts?.hasLeases != true
+    }
+    private var reservedCount: Int { reservations.reduce(0) { $0 + $1.cost } }
+    package var copiesAll: Bool { entries.contains { $0.kind != .local } }
+    private func artifactStore() throws -> OwnedArtifactStore {
+        if let artifacts { return artifacts }
+        let store = try OwnedArtifactStore(base: artifactBaseForValidation, cleanOrphans: cleanOrphansForValidation)
+        store.setLeaseObserver { [weak self] in
+            Task { @MainActor [weak self] in self?.notifyReadiness() }
+        }
+        artifacts = store
+        browserService = BrowserImportService(artifacts: store, configuration: downloadConfigurationForValidation)
+        return store
+    }
     private(set) var autoHidePending = false
     private var fileAccess: [UUID: ShelfFileAccess] = [:]
     private var outboundAccess: [UUID: [ShelfFileAccess]] = [:]
@@ -121,6 +174,7 @@ public final class ShelfStore: ObservableObject {
         hotkeyEnabled = defaults.object(forKey: Keys.hotkeyEnabled) as? Bool ?? true
         shakeEnabled = defaults.object(forKey: Keys.shakeEnabled) as? Bool ?? false
         shakeSensitivity = ShakeSensitivity(rawValue: defaults.string(forKey: Keys.shakeSensitivity) ?? "") ?? .medium
+        thumbnailService.onActivityChange = { [weak self] in self?.notifyReadiness() }
     }
 
     public var frontEntry: ShelfEntry? {
@@ -133,32 +187,233 @@ public final class ShelfStore: ObservableObject {
     public func markOnboardingCompleted() { defaults.set(true, forKey: Keys.onboarding) }
 
     public func setDropTargeted(_ value: Bool) {
-        if isDropTargeted != value { isDropTargeted = value }
+        if isDropTargeted != value { isDropTargeted = value; notifyReadiness() }
     }
 
     @discardableResult
     public func stageDrop(_ urls: [URL], completion: (@MainActor @Sendable (AddResult) -> Void)? = nil) -> Bool {
-        let access = urls.prefix(ledger.capacity - pendingFileCount).filter(\.isFileURL).map(ShelfFileAccess.init)
-        let requestedCount = urls.count
+        guard acceptsNewWork else { completion?(AddResult(rejected: urls.count)); return false }
+        // Filter before capacity so text/remote URLs cannot steal local slots.
+        var known = Set((ledger.entries + (ledger.undoSnapshot?.entries ?? [])).filter { $0.kind == .local }.map { $0.url.standardizedFileURL })
+        for reservation in reservations { known.formUnion(reservation.localURLs) }
+        var duplicates = 0
+        let local = urls.filter { url in
+            guard url.isFileURL else { return false }
+            guard known.insert(url.standardizedFileURL).inserted else { duplicates += 1; return false }
+            return true
+        }
+        let slots = max(0, ledger.capacity - ledger.retainedReferenceCount - reservedCount)
+        let access = local.prefix(slots).map(ShelfFileAccess.init)
         guard !access.isEmpty else {
-            completion?(commitDrop([], requestedCount: requestedCount))
+            completion?(commitDrop([], requestedCount: urls.count, duplicates: duplicates))
             return false
         }
+        let id = UUID()
+        var reservation = Reservation(id: id, generation: dropGeneration, cost: access.count, requested: urls.count, completion: completion)
+        reservation.duplicates = duplicates
+        reservation.localURLs = Set(access.map { $0.url.standardizedFileURL })
+        reservations.append(reservation)
         pendingFileCount += access.count
-        let generation = dropGeneration
+        let knownIdentities = ledger.retainedIdentityKeys
+        notifyReadiness()
         metadataQueue.async { [weak self] in
-            let candidates = access.compactMap(Self.readMetadata)
+            var identities = knownIdentities
+            var resourceDuplicates = 0
+            var candidates: [(ShelfEntry, ShelfFileAccess)] = []
+            // A duplicate/hardlink or unreadable candidate must not steal the final
+            // reserved slot from a later valid file in the same drop.
+            for (offset, url) in local.enumerated() {
+                guard candidates.count < access.count else { break }
+                let candidateAccess = offset < access.count ? access[offset] : ShelfFileAccess(url)
+                guard let candidate = Self.readMetadata(candidateAccess) else { continue }
+                guard identities.insert(candidate.0.identityKey).inserted else { resourceDuplicates += 1; continue }
+                candidates.append(candidate)
+            }
+            let resolvedCandidates = candidates
+            let resolvedDuplicates = resourceDuplicates
             DispatchQueue.main.async { [weak self] in
-                self?.pendingFileCount -= access.count
-                guard let self, self.dropGeneration == generation else {
-                    completion?(AddResult(rejected: requestedCount))
-                    return
-                }
-                let result = self.commitDrop(candidates, requestedCount: requestedCount)
-                completion?(result)
+                guard let self else { return }
+                self.pendingFileCount -= access.count
+                if let index = self.reservations.firstIndex(where: { $0.id == id }) { self.reservations[index].duplicates += resolvedDuplicates }
+                self.resolve(id, resolvedCandidates.map { ($0.0, $0.1, nil) })
+                self.notifyReadiness()
             }
         }
         return true
+    }
+
+    /// Reserve in drop order, then drain only consecutive terminal reservations.
+    /// Clear releases reservations immediately; late workers have no authority to commit.
+    private func resolve(_ id: UUID, _ result: [(ShelfEntry, ShelfFileAccess?, OwnedArtifact?)]) {
+        guard let index = reservations.firstIndex(where: { $0.id == id }),
+              reservations[index].generation == dropGeneration, reservations[index].result == nil else { return }
+        reservations[index].result = result
+        while let first = reservations.first, let result = first.result {
+            reservations.removeFirst()
+            let added = commitDrop(result, requestedCount: first.requested, duplicates: first.duplicates)
+            first.completion?(added)
+        }
+        notifyReadiness()
+    }
+
+    @discardableResult
+    package func stageBrowserDrop(_ payloads: [BrowserDropPayload]) -> Bool {
+        guard acceptsNewWork else { return false }
+        // Finder's all-file drop must retain batch admission: one invalid file or
+        // hardlink must not reserve the final slot ahead of a later valid file.
+        let localURLs = payloads.compactMap { payload -> URL? in
+            if case let .local(url) = payload { return url }
+            return nil
+        }
+        if !payloads.isEmpty, localURLs.count == payloads.count { return stageDrop(localURLs) }
+        var accepted = false
+        var rejected = 0
+        let promisesPresent = payloads.contains { if case .promise = $0 { return true }; return false }
+        let quarantine: URL?
+        do { quarantine = promisesPresent ? try artifactStore().quarantine() : nil }
+        catch { statusMessage = "Browser storage couldn't be opened."; return false }
+        for var payload in payloads {
+            if case .rejected = payload { rejected += 1; continue }
+            if case let .local(url) = payload { accepted = stageDrop([url]) || accepted; continue }
+            guard ledger.retainedReferenceCount + reservedCount < ledger.capacity else { rejected += 1; continue }
+            let id = UUID()
+            switch payload {
+            case let .link(raw):
+                guard let url = ShelfLedger.validWebURL(raw) else { rejected += 1; continue }
+                reservations.append(Reservation(id: id, generation: dropGeneration, cost: 1, requested: 1, completion: nil))
+                resolve(id, [(ShelfEntry(url: url, identityKey: "web:\(url.absoluteString)", displayName: url.host ?? url.absoluteString, kind: .webLink, sourceURL: url), nil, nil)])
+            case .imageData, .pasteboardImage, .directImage, .pinterest, .promise:
+                // Unresolved promise producers remain admitted even after their first
+                // card resolves. The public SDK cannot prove a legacy producer ended.
+                let ordinaryActive = browserActiveID != nil && unresolvedPromises[browserActiveID!] == nil ? 1 : 0
+                guard browserQueue.count + ordinaryActive + unresolvedPromises.count < 4 else { rejected += 1; continue }
+                if case let .pasteboardImage(item, type, source) = payload {
+                    guard let data = item.data(forType: type) else { rejected += 1; continue }
+                    payload = .imageData(data, source: source)
+                }
+                if case let .imageData(data, _) = payload, data.count > OwnedArtifactStore.imageLimit { rejected += 1; continue }
+                reservations.append(Reservation(id: id, generation: dropGeneration, cost: 1, requested: 1, completion: nil))
+                browserQueue.append((id, payload, quarantine))
+            case .local, .rejected: break
+            }
+            accepted = true
+        }
+        startNextBrowserJob()
+        if rejected > 0 { statusMessage = "\(rejected) item(s) rejected: Shelf capacity or browser import limit (4 images)." }
+        notifyReadiness()
+        return accepted
+    }
+
+    private func startNextBrowserJob() {
+        guard browserActiveID == nil, browserTask == nil, !browserQueue.isEmpty else { return }
+        let (id, payload, quarantine) = browserQueue.removeFirst()
+        browserActiveID = id
+        do {
+            let artifacts = try artifactStore()
+            if case let .promise(receiver) = payload, let quarantine {
+                let receipt = PromiseReceipt(receiver)
+                unresolvedPromises[id] = receipt
+                promiseQuarantines[id] = quarantine
+                artifacts.markPromiseStarted(id)
+                let generation = dropGeneration
+                receiver.receivePromisedFiles(atDestination: quarantine, options: [:], operationQueue: promiseQueue) { @Sendable [weak self, artifacts, receipt] url, error in
+                    let outcome = receipt.outcome(url: url, failed: error != nil)
+                    // The coordinated URL must be copied before this callback returns.
+                    let result: Result<OwnedArtifact, any Error> = Result {
+                        if let error { throw error }
+                        guard outcome.importFirst else { throw CancellationError() }
+                        return try artifacts.importImage(at: url, containedIn: quarantine)
+                    }
+                    Task { @MainActor [weak self] in
+                        guard let self else { return }
+                        // One reservation per pasteboard item. Legacy extra results
+                        // cannot consume unreserved slots or resurrect a cleared drop.
+                        if generation == self.dropGeneration, self.reservations.contains(where: { $0.id == id && $0.result == nil }) {
+                            self.finishBrowser(id, result: result, source: nil)
+                        }
+                        if generation == self.dropGeneration, !outcome.importFirst, error == nil {
+                            self.statusMessage = "Additional output from one promise item wasn't staged."
+                        }
+                        if outcome.completed { self.completePromise(id, artifacts: artifacts) }
+                        // The coordinated copy for this item has ended. An ambiguous
+                        // producer remains admitted, but cannot stall unrelated jobs.
+                        if self.browserActiveID == id {
+                            self.browserActiveID = nil
+                            self.startNextBrowserJob()
+                        }
+                        self.notifyReadiness()
+                    }
+                }
+                statusMessage = "Receiving image from your browser…"
+            } else {
+                let source: URL?
+                switch payload { case let .directImage(url), let .pinterest(url): source = url; case let .imageData(_, url): source = url; default: source = nil }
+                if case .pinterest = payload { statusMessage = "Finding the best available Pinterest photo…" }
+                else if let source, PinterestImageResolver.isImage(source) { statusMessage = "Downloading the best available photo…" }
+                let service = browserService!
+                browserTask = Task { [weak self] in
+                    let result: Result<OwnedArtifact, any Error>
+                    do { result = .success(try await service.image(payload)) } catch { result = .failure(error) }
+                    guard let self else { return }
+                    self.finishBrowser(id, result: result, source: source)
+                    self.browserTask = nil
+                    if self.browserActiveID == id { self.browserActiveID = nil }
+                    self.startNextBrowserJob()
+                    self.notifyReadiness()
+                }
+            }
+        } catch {
+            resolve(id, [])
+            browserActiveID = nil
+            startNextBrowserJob()
+        }
+        notifyReadiness()
+    }
+
+    private func completePromise(_ id: UUID, artifacts: OwnedArtifactStore) {
+        // Run behind the coordinated callback, so no quarantine is removed while
+        // AppKit is still reading it. Keep readiness blocked through cleanup.
+        pendingPromiseCleanup += 1
+        promiseQueue.addOperation { [weak self, artifacts] in
+            artifacts.markPromiseFinished(id)
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.unresolvedPromises.removeValue(forKey: id)
+                let quarantine = self.promiseQuarantines.removeValue(forKey: id)
+                if self.browserActiveID == id { self.browserActiveID = nil }
+                if let quarantine,
+                   !self.promiseQuarantines.values.contains(quarantine),
+                   !self.browserQueue.contains(where: { $0.2 == quarantine }) {
+                    self.promiseQueue.addOperation { [weak self, artifacts] in
+                        artifacts.removeQuarantine(quarantine)
+                        Task { @MainActor [weak self] in
+                            self?.pendingPromiseCleanup -= 1
+                            self?.notifyReadiness()
+                        }
+                    }
+                } else { self.pendingPromiseCleanup -= 1 }
+                self.startNextBrowserJob()
+                self.notifyReadiness()
+            }
+        }
+    }
+
+    private func finishBrowser(_ id: UUID, result: Result<OwnedArtifact, any Error>, source: URL?) {
+        switch result {
+        case let .success(artifact):
+            let name = source?.lastPathComponent.isEmpty == false ? source!.lastPathComponent : "Browser image.\(artifact.url.pathExtension)"
+            let entry = ShelfEntry(url: artifact.url, identityKey: "image:\(artifact.digest)", displayName: name,
+                                   byteCount: artifact.byteCount, kind: .ownedImage, sourceURL: source)
+            resolve(id, [(entry, nil, artifact)])
+        case .failure:
+            let live = reservations.contains { $0.id == id }
+            resolve(id, [])
+            if live {
+                statusMessage = source.map(PinterestImageResolver.isPin) == true
+                    ? "Couldn't download this Pinterest photo. It may be private, unavailable, or exceed image limits."
+                    : "Image import failed or exceeded the image/storage limits."
+            }
+        }
     }
 
     private nonisolated static func readMetadata(_ access: ShelfFileAccess) -> (ShelfEntry, ShelfFileAccess)? {
@@ -176,12 +431,14 @@ public final class ShelfStore: ObservableObject {
         return (entry, access)
     }
 
-    private func commitDrop(_ candidates: [(ShelfEntry, ShelfFileAccess)], requestedCount: Int) -> AddResult {
+    private func commitDrop(_ candidates: [(ShelfEntry, ShelfFileAccess?, OwnedArtifact?)], requestedCount: Int, duplicates: Int = 0) -> AddResult {
         var result = ledger.add(candidates.map { $0.0 })
-        result.rejected += requestedCount - candidates.count
+        result.rejected += requestedCount - candidates.count - duplicates
+        result.duplicates += duplicates
         let stagedIDs = Set(ledger.entries.map(\.id))
-        for (entry, access) in candidates where stagedIDs.contains(entry.id) {
+        for (entry, access, artifact) in candidates where stagedIDs.contains(entry.id) {
             fileAccess[entry.id] = access
+            ownedEntries[entry.id] = artifact
         }
         refresh()
         if result.added > 0, panelVisible { dropFeedbackID = UUID() }
@@ -203,9 +460,26 @@ public final class ShelfStore: ObservableObject {
         undoTask = nil
         undoMessage = nil
         dropGeneration += 1
+        let cancelled = reservations
+        reservations.removeAll()
+        browserQueue.removeAll()
+        for receipt in unresolvedPromises.values { receipt.abandon() }
+        browserTask?.cancel()
+        if let active = browserActiveID, unresolvedPromises[active] != nil { browserActiveID = nil }
+        for reservation in cancelled { reservation.completion?(AddResult(rejected: reservation.requested)) }
         statusMessage = nil
         autoHidePending = false
         refresh(allowAutoHide: false)
+    }
+
+    package func shutdown() {
+        acceptsNewWork = false
+        hideDidOccur()
+        clearAll()
+        // Running outbound/AppKit callbacks retain their own leases. Shutdown
+        // never removes unresolved promise quarantines or any original file.
+        browserService = nil
+        artifacts = nil
     }
 
     public func remove(_ id: UUID) {
@@ -244,10 +518,41 @@ public final class ShelfStore: ObservableObject {
     }
 
     public func beginOutbound(entryIDs: [UUID]) -> OutboundSnapshot? {
+        guard acceptsNewWork else { return nil }
+        let selected = ledger.entries.filter { entryIDs.contains($0.id) }
+        var leases: [UUID: OwnedArtifact] = [:]
+        // Reserve the actual bytes before AppKit starts the drag. Providers take
+        // their own strong references for fulfillment after draggingSession ended.
+        do {
+            for entry in selected {
+                switch entry.kind {
+                case .local: break
+                case .webLink: leases[entry.id] = try artifactStore().webLocation(entry.url)
+                case .ownedImage:
+                    guard let artifact = ownedEntries[entry.id] else {
+                        statusMessage = "The staged image is no longer available."
+                        return nil
+                    }
+                    leases[entry.id] = artifact
+                }
+            }
+        } catch OwnedArtifactStore.Failure.busy {
+            statusMessage = "Image storage is busy. Try dragging again."
+            return nil
+        } catch { statusMessage = "Link export couldn't be created."; return nil }
         guard let snapshot = ledger.beginOutbound(entryIDs: entryIDs) else { return nil }
         outboundAccess[snapshot.sessionID] = snapshot.entryIDs.compactMap { fileAccess[$0] }
+        outboundArtifacts[snapshot.sessionID] = leases
+        if selected.contains(where: { $0.kind != .local }) { outboundCopy.insert(snapshot.sessionID) }
+        notifyReadiness()
         return snapshot
     }
+
+    package func exportArtifacts(for sessionID: UUID) -> [UUID: OwnedArtifact] {
+        outboundArtifacts[sessionID] ?? [:]
+    }
+
+    func outboundIsCopy(_ sessionID: UUID) -> Bool { outboundCopy.contains(sessionID) }
 
     func canDiscardOutbound(sessionID: UUID) -> Bool {
         guard let snapshot = ledger.activeOutbound[sessionID] else { return false }
@@ -261,9 +566,12 @@ public final class ShelfStore: ObservableObject {
 
     public func finishOutbound(sessionID: UUID, operation: NSDragOperation) {
         guard outboundAccess.removeValue(forKey: sessionID) != nil else { return }
+        let copyOnly = outboundCopy.remove(sessionID) != nil
+        outboundArtifacts.removeValue(forKey: sessionID)
         let discardWasAccepted = discardSessions.remove(sessionID) != nil
         let session = ledger.activeOutbound[sessionID]
-        let retired = ledger.finishOutbound(sessionID: sessionID, acceptedMove: operation == .move)
+        let retired = ledger.finishOutbound(sessionID: sessionID, acceptedMove: !copyOnly && operation == .move,
+                                            acceptedCopy: copyOnly && operation == .copy)
         if discardWasAccepted, operation == .generic, let session,
            let snapshot = ledger.remove(ids: Set(session.entryIDs)) {
             scheduleUndo(for: snapshot)
@@ -294,18 +602,21 @@ public final class ShelfStore: ObservableObject {
     }
 
     public func revealInFinder(_ entry: ShelfEntry) {
-        NSWorkspace.shared.activateFileViewerSelecting([entry.url])
+        if entry.kind == .webLink { NSWorkspace.shared.open(entry.url) }
+        else { NSWorkspace.shared.activateFileViewerSelecting([entry.url]) }
     }
 
     private func refresh(allowAutoHide: Bool = true) {
         let retainedIDs = Set(ledger.entries.map(\.id)).union(ledger.undoSnapshot?.entries.map(\.id) ?? [])
         fileAccess = fileAccess.filter { retainedIDs.contains($0.key) }
+        ownedEntries = ownedEntries.filter { retainedIDs.contains($0.key) }
         if entries != ledger.entries {
             autoHidePending = allowAutoHide && panelVisible && ledger.entries.isEmpty
             entries = ledger.entries
         }
         if selectedEntryID != ledger.frontEntry?.id { selectedEntryID = ledger.frontEntry?.id }
         requestVisibleThumbnails()
+        notifyReadiness()
     }
 
     private func requestVisibleThumbnails() {
@@ -315,7 +626,7 @@ public final class ShelfStore: ObservableObject {
         let removed = Set(thumbnails.keys).subtracting(visibleIDs)
         if !removed.isEmpty { thumbnails = thumbnails.filter { visibleIDs.contains($0.key) } }
         attemptedThumbnails.formIntersection(visibleIDs)
-        thumbnailService.update(entries: visible.filter { !attemptedThumbnails.contains($0.id) }, access: fileAccess) { [weak self] id, image in
+        thumbnailService.update(entries: visible.filter { !attemptedThumbnails.contains($0.id) }, access: fileAccess, artifacts: ownedEntries) { [weak self] id, image in
             guard let self else { return }
             self.attemptedThumbnails.insert(id)
             if let image { self.thumbnails[id] = image }

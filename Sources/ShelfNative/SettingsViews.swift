@@ -6,6 +6,7 @@ import SwiftUI
 struct SettingsRootView: View {
     @ObservedObject var store: ShelfStore
     @ObservedObject var launchAtLogin: LaunchAtLoginSettings
+    @ObservedObject var updates: UpdateController
 
     var body: some View {
         HStack(alignment: .top, spacing: 0) {
@@ -77,7 +78,7 @@ struct SettingsRootView: View {
             SettingsGroup("Finder gesture", theme: store.theme) {
                 Toggle(isOn: $store.shakeEnabled) {
                     SettingLabel("Shake to open Shelf", detail: store.shakeEnabled && !store.shakeMonitoring
-                        ? "Mouse monitoring is unavailable. Use the menu bar or shortcut."
+                        ? "Monitoring is stopped. Check Enable Shelf in the menu bar; Open Shelf remains available."
                         : "Drag a file in Finder, then shake it left and right with your mouse or trackpad.")
                 }
                 Divider()
@@ -90,6 +91,28 @@ struct SettingsRootView: View {
                 .disabled(!store.shakeEnabled)
                 Text("High responds to smaller, slower movements.")
                     .font(.caption).foregroundStyle(.secondary)
+            }
+            updateSettings
+        }
+    }
+
+    private var updateSettings: some View {
+        SettingsGroup("Updates", theme: store.theme) {
+            Toggle(isOn: Binding(get: { updates.automaticChecks }, set: { updates.setAutomaticChecks($0) })) {
+                SettingLabel("Automatically check for updates", detail: "Check periodically. You choose when to download, install, and restart.")
+            }
+            .disabled(!updates.isConfigured)
+            Divider()
+            HStack(alignment: .center, spacing: 12) {
+                Text(updates.status)
+                    .font(.callout).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityLabel("Update status: \(updates.status)")
+                Spacer(minLength: 0)
+                Button(updates.updateAvailable ? "View Update…" : "Check for Updates…") {
+                    updates.checkForUpdates()
+                }
+                .disabled(!updates.canCheck)
             }
         }
     }
@@ -143,17 +166,18 @@ struct SettingsRootView: View {
                     Text(versionLabel).font(.callout).foregroundStyle(.secondary)
                 }
             }
-            Text("Stage files temporarily while you move between Finder folders or other apps.")
+            updateSettings
+            Text("Stage files, web links, and browser images temporarily while you move between apps.")
                 .font(.system(size: 13)).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
             SettingsGroup("Using Shelf", theme: store.theme) {
-                helpRow("Stage files", "Open Shelf from the menu bar or shortcut, then drop files or folders onto it.", symbol: "tray.and.arrow.down")
+                helpRow("Stage items", "Open Shelf from the menu bar or shortcut, then drop files, web links, or browser images. Pinterest photo links try the best available public image; other page links stay links unless the browser supplies an image.", symbol: "tray.and.arrow.down")
                 Divider()
-                helpRow("Move files", "Drag the stack to move everything. Use Drag One Out for the front item. Click the list icon to choose a different item.", symbol: "arrow.up.right.square")
+                helpRow("Move or copy", "Local files use Move. Links, imported images, and mixed stacks use Copy. When the destination accepts the drop, those cards leave Shelf. Cancelling keeps them here.", symbol: "arrow.up.right.square")
                 Divider()
                 helpRow("Clear the shelf", "Clear All drops every reference and closes the panel. Trash offers Undo for removed items. Your files stay in place when you clear or remove them.", symbol: "trash")
             }
-            Text("Shelf keeps staged references for the current session. Preferences are saved on this Mac.")
+            Text("Items stay for the current session. Preferences are saved on this Mac. Turn off Enable Shelf in the menu bar to pause shake and the global shortcut without clearing your items.")
                 .font(.callout).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
         }

@@ -1,6 +1,7 @@
 import AppKit
 import ShelfCore
 import SwiftUI
+import UniformTypeIdentifiers
 
 public struct ShelfPanelView: View {
     @ObservedObject var store: ShelfStore
@@ -10,6 +11,7 @@ public struct ShelfPanelView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var showingBrowser = false
     @State private var trashTargeted = false
+    @State private var deckHovered = false
 
     init(store: ShelfStore, onOpenSettings: @escaping () -> Void, onHide: @escaping () -> Void, onDragStart: @escaping () -> Void) {
         self.store = store
@@ -43,15 +45,6 @@ public struct ShelfPanelView: View {
                     undoToast.padding([.horizontal, .bottom], 12)
                 }
             }
-            .overlay(alignment: .top) {
-                if let message = store.statusMessage {
-                    Text(message).font(.system(size: 10)).foregroundStyle(secondary)
-                        .padding(.horizontal, 8).padding(.vertical, 4)
-                        .background(theme.surface, in: Capsule()).padding(.top, 58)
-                        .allowsHitTesting(false)
-                        .transition(.opacity)
-                }
-            }
         }
         .frame(width: 261, height: 326)
         .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
@@ -67,13 +60,14 @@ public struct ShelfPanelView: View {
         .onChange(of: store.entries.isEmpty) { _, _ in hideIfEmpty() }
         .onChange(of: store.isUndoAvailable) { _, _ in hideIfEmpty() }
         .onChange(of: store.isDropTargeted) { _, _ in hideIfEmpty() }
+        .onChange(of: store.hasPendingImports) { _, _ in hideIfEmpty() }
         .onChange(of: showingBrowser) { _, _ in hideIfEmpty() }
         .onChange(of: store.hideWhenEmpty) { _, _ in hideIfEmpty() }
     }
 
     private func hideIfEmpty() {
         guard store.autoHidePending, store.entries.isEmpty, store.hideWhenEmpty,
-              !store.isUndoAvailable, !store.isDropTargeted, !showingBrowser else { return }
+              !store.isUndoAvailable, !store.isDropTargeted, !store.hasPendingImports, !showingBrowser else { return }
         onHide()
     }
 
@@ -92,7 +86,7 @@ public struct ShelfPanelView: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Browse Shelf")
-                .help("Choose a file from the shelf")
+                .help("Choose the front card")
             }
 
             if let front = store.frontEntry {
@@ -102,7 +96,7 @@ public struct ShelfPanelView: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Remove \(front.displayName) from Shelf")
-                .help("Remove the front item from Shelf. Its original stays in Finder.")
+                .help("Remove the front card from Shelf")
                 .overlay { ShelfTrashTarget(store: store, isTargeted: $trashTargeted).accessibilityHidden(true) }
             }
 
@@ -135,7 +129,7 @@ public struct ShelfPanelView: View {
     }
 
     private var countLabel: String {
-        guard !store.entries.isEmpty else { return "Empty shelf" }
+        guard !store.entries.isEmpty else { return store.hasPendingImports ? "Import in progress" : "Empty shelf" }
         let count = store.entries.count
         let label = "\(count) \(count == 1 ? "item" : "items")"
         let sizes = store.entries.compactMap(\.byteCount)
@@ -153,32 +147,49 @@ public struct ShelfPanelView: View {
         return store.canHideMenuBar ? "Open Shelf with \(store.shortcut.displayName)" : "Open Shelf from the menu bar"
     }
 
+    private var emptyPresentation: (symbol: String, title: String, detail: String) {
+        if store.isDropTargeted { return ("tray.and.arrow.down.fill", "Release to add to Shelf", "Files, web links, and images") }
+        if store.hasPendingImports { return ("hourglass", "Adding to Shelf…", store.statusMessage ?? "Preparing your items") }
+        if let message = store.statusMessage { return ("info.circle", "Shelf is empty", message) }
+        return ("tray.and.arrow.down", "Drop items here", "Files, web links, and images")
+    }
+
     private var emptyState: some View {
-        VStack(spacing: 10) {
-            VStack(spacing: 8) {
-                Image(systemName: store.isDropTargeted ? "tray.and.arrow.down.fill" : "tray.and.arrow.down")
-                    .font(.system(size: 28, weight: .medium))
-                    .foregroundStyle(Color.accentColor)
-                    .frame(width: 56, height: 52)
-                    .background(Color.accentColor.opacity(0.10), in: RoundedRectangle(cornerRadius: 14))
-                    .padding(.bottom, 5)
+        let presentation = emptyPresentation
+        return VStack(spacing: 10) {
+            VStack(spacing: 7) {
+                Image(systemName: presentation.symbol)
+                    .font(.system(size: 33, weight: .regular))
+                    .foregroundStyle(store.isDropTargeted ? Color.accentColor : secondary)
+                    .frame(height: 45)
+                    .padding(.bottom, 3)
                     .accessibilityHidden(true)
-                Text(store.isDropTargeted ? "Release to add to Shelf" : "Drop files here")
-                    .font(.system(size: 15, weight: .semibold))
-                Text("Files and folders stay in place until you move them out.")
-                    .font(.system(size: 11)).foregroundStyle(secondary)
-                    .frame(maxWidth: 180)
+                Text(presentation.title)
+                    .font(.system(size: 14, weight: .semibold))
+                Text(presentation.detail)
+                    .font(.system(size: 11))
+                    .foregroundStyle(store.statusMessage == nil ? secondary : foreground)
+                    .frame(maxWidth: 193)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             .multilineTextAlignment(.center)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(theme.inset, in: RoundedRectangle(cornerRadius: 10))
+            .background {
+                let target = RoundedRectangle(cornerRadius: 10)
+                target.fill(theme.inset)
+                target.fill(Color.accentColor.opacity(store.isDropTargeted ? 0.08 : 0))
+            }
             .overlay {
                 RoundedRectangle(cornerRadius: 10)
                     .strokeBorder(store.isDropTargeted ? Color.accentColor : border,
                                   style: StrokeStyle(lineWidth: store.isDropTargeted ? 1.5 : 1, dash: store.isDropTargeted ? [] : [4, 3]))
                     .allowsHitTesting(false)
             }
-            if !store.isUndoAvailable {
+            if store.hasPendingImports {
+                Button("Cancel import") { store.clearAll() }
+                    .controlSize(.small)
+                    .help("Cancel pending imports and keep your originals.")
+            } else if !store.isUndoAvailable {
                 Text(emptyHint).font(.system(size: 10)).foregroundStyle(secondary)
                     .multilineTextAlignment(.center)
             }
@@ -188,6 +199,13 @@ public struct ShelfPanelView: View {
         .padding(.bottom, store.isUndoAvailable ? 54 : 13)
     }
 
+    private var deckCaption: (symbol: String, text: String) {
+        if store.isDropTargeted { return ("tray.and.arrow.down.fill", "Release to add to Shelf") }
+        if let message = store.statusMessage { return ("info.circle", message) }
+        if store.hasPendingImports { return ("hourglass", "Adding to Shelf…") }
+        return ("hand.draw", store.copiesAll ? "Drag to Copy All" : "Drag to Move All")
+    }
+
     private var filledState: some View {
         VStack(spacing: 0) {
             VStack(spacing: 0) {
@@ -195,11 +213,14 @@ public struct ShelfPanelView: View {
                 if store.isUndoAvailable {
                     undoToast.padding(.horizontal, 14)
                 } else {
-                    Label(store.entries.count == 1 ? "Drag the card to move it" : "Drag the stack to move all \(store.entries.count)", systemImage: "hand.draw")
+                    let caption = deckCaption
+                    Label(caption.text, systemImage: caption.symbol)
                         .font(.system(size: 10, weight: .medium))
-                        .foregroundStyle(secondary)
-                        .frame(height: 32)
-                        .accessibilityHidden(true)
+                        .foregroundStyle(store.isDropTargeted ? Color.accentColor : store.statusMessage != nil ? foreground : secondary)
+                        .lineLimit(3)
+                        .padding(.horizontal, 14)
+                        .frame(height: 38)
+                        .help(caption.text)
                 }
             }
             .frame(height: 215)
@@ -216,22 +237,23 @@ public struct ShelfPanelView: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .accessibilityHint("Remove every reference and close Shelf")
+                .accessibilityLabel("Remove all items from Shelf")
+                .accessibilityHint("Clear Shelf and close the panel")
                 .help("Empty Shelf and close it. Your files stay in Finder.")
                 Spacer()
                 if let front = store.frontEntry {
-                    Label("Drag One Out", systemImage: "arrow.up.right.square")
+                    Label(front.kind == .local ? "Move One" : "Copy One", systemImage: "arrow.up.right.square")
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(foreground)
                         .padding(.horizontal, 10).frame(height: 30)
                         .background(Color.accentColor.opacity(0.14), in: RoundedRectangle(cornerRadius: 7))
                         .overlay { RoundedRectangle(cornerRadius: 7).strokeBorder(Color.accentColor.opacity(0.42)).allowsHitTesting(false) }
                         .overlay { OutboundDragSurface(selection: .front, store: store, onClick: openBrowser) }
-                        .accessibilityLabel("Drag one out, \(front.displayName)")
-                        .accessibilityHint("Drag to move this file. Activate to choose a different file.")
+                        .accessibilityLabel("\(front.kind == .local ? "Move One" : "Copy One"), \(front.displayName)")
+                        .accessibilityHint("Drag this item out. Activate to choose a different item.")
                         .accessibilityAddTraits(.isButton)
                         .accessibilityAction { openBrowser() }
-                        .help("Drag to move \(front.displayName). Click to choose a file.")
+                        .help("\(front.kind == .local ? "Move" : "Copy") \(front.displayName). Click to choose an item.")
                 }
             }
             .padding(.horizontal, 14)
@@ -249,6 +271,12 @@ public struct ShelfPanelView: View {
             }
             if let front = store.frontEntry {
                 FileCardView(entry: front, image: store.thumbnails[front.id], theme: theme)
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .strokeBorder(Color.accentColor, lineWidth: 1.5)
+                            .opacity(deckHovered || store.isDropTargeted ? 1 : 0)
+                            .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: deckHovered)
+                    }
                     .offset(y: 3)
             }
         }
@@ -257,11 +285,14 @@ public struct ShelfPanelView: View {
         .overlay {
             OutboundDragSurface(selection: .all, store: store, onClick: openBrowser)
                 .accessibilityElement()
-                .accessibilityLabel("Move all \(store.entries.count) staged items")
-                .accessibilityHint("Drag the deck to move all items. Activate to browse them.")
+                .accessibilityLabel("\(store.copiesAll ? "Copy All" : "Move All"), \(countLabel)")
+                .accessibilityValue(store.frontEntry.map { "Front card, \($0.kind == .webLink ? $0.url.absoluteString : $0.displayName)" } ?? "")
+                .accessibilityHint(store.copiesAll ? "Drag to copy all items. Cards remain on Shelf." : "Drag to move all items. Activate to browse them.")
+                .help(store.copiesAll ? "Copy All. Mixed decks copy local files too; cards stay on Shelf." : "Move All")
                 .accessibilityAddTraits(.isButton)
                 .accessibilityAction { openBrowser() }
         }
+        .onHover { deckHovered = $0 }
     }
 
     private func backCard(angle: Double, x: CGFloat, y: CGFloat) -> some View {
@@ -326,48 +357,131 @@ private struct ShelfDropBorder: View {
     }
 }
 
+private struct LinkCaption {
+    let title: String
+    let detail: String?
+
+    init(_ entry: ShelfEntry) {
+        let url = entry.url
+        let host = url.host ?? url.absoluteString
+        let authority = url.port.map { "\(host):\($0)" } ?? host
+        let name = entry.displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !name.isEmpty, name.caseInsensitiveCompare(host) != .orderedSame,
+           name.caseInsensitiveCompare(authority) != .orderedSame, name != url.absoluteString {
+            title = name
+            detail = authority
+        } else {
+            title = authority
+            let path = url.path(percentEncoded: false)
+            if !path.isEmpty && path != "/" { detail = path }
+            else if let query = url.query { detail = "?\(query)" }
+            else { detail = url.fragment.map { "#\($0)" } }
+        }
+    }
+}
+
 private struct FileCardView: View {
     let entry: ShelfEntry
     let image: NSImage?
     let theme: ShelfTheme
 
-    private var kind: String {
-        if entry.isDirectory { return "FOLDER" }
+    private var isImage: Bool {
+        entry.kind == .ownedImage || (!entry.isDirectory && UTType(filenameExtension: entry.url.pathExtension)?.conforms(to: .image) == true)
+    }
+
+    private var fileDetail: String {
         let ext = entry.url.pathExtension.uppercased()
-        return ext.isEmpty ? "FILE" : String(ext.prefix(5))
+        let kind = entry.isDirectory ? "Folder" : ext.isEmpty ? "File" : ext
+        if let bytes = entry.byteCount {
+            return "\(kind) · \(ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file))"
+        }
+        return kind
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text(kind).font(.system(size: 8, weight: .bold))
-                .foregroundStyle(Color.accentColor)
-            ZStack {
-                RoundedRectangle(cornerRadius: 7).fill(theme.inset)
-                if let image {
-                    Image(nsImage: image).resizable().scaledToFit().padding(2)
-                } else {
-                    Image(nsImage: entry.fileTypeIcon)
-                        .resizable().scaledToFit().padding(20)
+        let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+        Group {
+            if entry.kind == .webLink {
+                linkFace
+            } else {
+                VStack(alignment: .leading, spacing: 0) {
+                    ZStack {
+                        theme.inset
+                        if let image {
+                            Image(nsImage: image).resizable()
+                                .aspectRatio(contentMode: isImage ? .fill : .fit)
+                                .frame(width: 116, height: 109)
+                        } else if isImage {
+                            Image(systemName: "photo").font(.system(size: 29)).foregroundStyle(.secondary)
+                        } else {
+                            Image(nsImage: entry.fileTypeIcon).resizable().scaledToFit()
+                                .frame(width: 54, height: 54)
+                        }
+                    }
+                    .frame(width: 116, height: 109)
+                    .clipped()
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(entry.displayName).font(.system(size: 11, weight: .semibold))
+                            .lineLimit(1).truncationMode(.middle)
+                        Text(fileDetail).font(.system(size: 9)).foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                    .padding(.horizontal, 9)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
                 }
             }
-            .frame(width: 96, height: 86)
-            .clipShape(RoundedRectangle(cornerRadius: 7))
-            Text(entry.displayName).font(.system(size: 11, weight: .semibold)).foregroundStyle(.primary)
-                .lineLimit(1).truncationMode(.middle).frame(maxWidth: .infinity, alignment: .leading)
-            Text(entry.byteCount.map { ByteCountFormatter.string(fromByteCount: $0, countStyle: .file) } ?? (entry.isDirectory ? "Folder" : "File"))
-                .font(.system(size: 9)).foregroundStyle(.secondary)
+        }
+        .frame(width: 116, height: 162)
+        .background(theme.surface)
+        .clipShape(shape)
+        .overlay { shape.strokeBorder(theme.divider) }
+        .shadow(color: .black.opacity(0.16), radius: 5, y: 3)
+    }
+
+    private var linkFace: some View {
+        let caption = LinkCaption(entry)
+        return VStack(alignment: .leading, spacing: 5) {
+            Label("Web link", systemImage: "link")
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(Color.accentColor)
+            Spacer(minLength: 0)
+            Text(caption.title).font(.system(size: 14, weight: .semibold))
+                .lineLimit(3).truncationMode(.tail)
+            if let detail = caption.detail {
+                Text(detail).font(.system(size: 10)).foregroundStyle(.secondary)
+                    .lineLimit(2).truncationMode(.middle)
+            }
         }
         .padding(10)
-        .frame(width: 116, height: 162)
-        .background(theme.surface, in: RoundedRectangle(cornerRadius: 10))
-        .overlay { RoundedRectangle(cornerRadius: 10).strokeBorder(theme.divider) }
-        .shadow(color: .black.opacity(0.18), radius: 6, y: 4)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
     }
 }
 
 private struct ShelfBrowserView: View {
     @ObservedObject var store: ShelfStore
     @Environment(\.dismiss) private var dismiss
+
+    @ViewBuilder
+    private func rowIcon(for entry: ShelfEntry) -> some View {
+        if entry.kind == .webLink {
+            Image(systemName: "link").font(.system(size: 15, weight: .medium))
+                .foregroundStyle(Color.accentColor)
+        } else if let image = store.thumbnails[entry.id] {
+            Image(nsImage: image).resizable().scaledToFit()
+        } else if entry.kind == .ownedImage {
+            Image(systemName: "photo").foregroundStyle(.secondary)
+        } else {
+            Image(nsImage: entry.fileTypeIcon).resizable().scaledToFit()
+        }
+    }
+
+    private func rowSource(for entry: ShelfEntry) -> String? {
+        switch entry.kind {
+        case .webLink: return nil
+        case .ownedImage: return entry.sourceURL?.absoluteString ?? "Browser image"
+        case .local: return entry.url.deletingLastPathComponent().path
+        }
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -387,12 +501,16 @@ private struct ShelfBrowserView: View {
                                 dismiss()
                             } label: {
                                 HStack(spacing: 10) {
-                                    Image(nsImage: entry.fileTypeIcon).resizable().frame(width: 30, height: 30)
+                                    rowIcon(for: entry)
+                                        .frame(width: 30, height: 30)
                                         .accessibilityHidden(true)
+                                    let link = entry.kind == .webLink ? LinkCaption(entry) : nil
                                     VStack(alignment: .leading, spacing: 3) {
-                                        Text(entry.displayName).lineLimit(1).truncationMode(.middle)
-                                        Text(entry.url.deletingLastPathComponent().path).font(.caption).foregroundStyle(.secondary)
-                                            .lineLimit(1).truncationMode(.middle)
+                                        Text(link?.title ?? entry.displayName).lineLimit(1).truncationMode(.middle)
+                                        if let detail = link?.detail ?? rowSource(for: entry) {
+                                            Text(detail).font(.caption).foregroundStyle(.secondary)
+                                                .lineLimit(1).truncationMode(.middle)
+                                        }
                                     }
                                     Spacer(minLength: 0)
                                     if entry.id == store.frontEntry?.id {
@@ -403,10 +521,11 @@ private struct ShelfBrowserView: View {
                                 .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
-                            .accessibilityHint("Bring this file to the front")
+                            .accessibilityHint("Bring this item to the front")
+                            .help(entry.kind == .webLink ? entry.url.absoluteString : entry.displayName)
                             Menu {
                                 Button("Bring to front") { store.select(entry.id); dismiss() }
-                                Button("Reveal in Finder") { store.revealInFinder(entry) }
+                                Button(entry.kind == .webLink ? "Open Link" : "Reveal in Finder") { store.revealInFinder(entry) }
                                 Divider()
                                 Button("Remove from Shelf", role: .destructive) { store.remove(entry.id) }
                             } label: { Image(systemName: "ellipsis") }
@@ -415,7 +534,7 @@ private struct ShelfBrowserView: View {
                         .contentShape(Rectangle())
                         .contextMenu {
                             Button("Bring to front") { store.select(entry.id); dismiss() }
-                            Button("Reveal in Finder") { store.revealInFinder(entry) }
+                            Button(entry.kind == .webLink ? "Open Link" : "Reveal in Finder") { store.revealInFinder(entry) }
                             Button("Remove from Shelf", role: .destructive) { store.remove(entry.id) }
                         }
                     }

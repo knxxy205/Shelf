@@ -3,6 +3,7 @@ import QuickLookThumbnailing
 import ShelfCore
 import SwiftUI
 import UniformTypeIdentifiers
+import ImageIO
 
 final class ShelfFileAccess: Sendable {
     let url: URL
@@ -20,6 +21,7 @@ final class ShelfFileAccess: Sendable {
 
 extension ShelfEntry {
     @MainActor var fileTypeIcon: NSImage {
+        if kind == .webLink { return NSWorkspace.shared.icon(for: .internetLocation) }
         let type = isDirectory ? UTType.folder : UTType(filenameExtension: url.pathExtension) ?? .data
         return NSWorkspace.shared.icon(for: type)
     }
@@ -29,29 +31,56 @@ extension ShelfEntry {
 final class ThumbnailService {
     private struct Job {
         let id: UUID
-        let access: ShelfFileAccess
+        let access: ShelfFileAccess?
+        let artifact: OwnedArtifact?
+        var url: URL { artifact?.url ?? access!.url }
     }
 
-    private var active: (id: UUID, token: UUID, request: QLThumbnailGenerator.Request)?
+    private var active: (id: UUID, token: UUID, request: QLThumbnailGenerator.Request?)?
+    private lazy var imageQueue = DispatchQueue(label: "app.shelf.mac.image-preview", qos: .utility)
+    private var outstanding: Set<UUID> = []
+    var hasWork: Bool { !outstanding.isEmpty || active != nil }
+    var onActivityChange: (() -> Void)?
     private var pending: [Job] = []
     private var completion: ((UUID, NSImage?) -> Void)?
 
-    func update(entries: [ShelfEntry], access: [UUID: ShelfFileAccess], completion: @escaping (UUID, NSImage?) -> Void) {
+    func update(entries: [ShelfEntry], access: [UUID: ShelfFileAccess], artifacts: [UUID: OwnedArtifact] = [:], completion: @escaping (UUID, NSImage?) -> Void) {
         self.completion = completion
         if let active, !entries.contains(where: { $0.id == active.id }) { cancelActive() }
         pending = entries.compactMap { entry in
-            guard active?.id != entry.id, let fileAccess = access[entry.id], !entry.isDirectory else { return nil }
-            return Job(id: entry.id, access: fileAccess)
+            guard active?.id != entry.id, !entry.isDirectory, entry.kind != .webLink,
+                  access[entry.id] != nil || artifacts[entry.id] != nil else { return nil }
+            return Job(id: entry.id, access: access[entry.id], artifact: artifacts[entry.id])
         }
         startNext()
     }
 
     private func startNext() {
-        guard active == nil, !pending.isEmpty else { return }
+        guard active == nil, outstanding.isEmpty, !pending.isEmpty else { return }
         let job = pending.removeFirst()
         let token = UUID()
+        if job.artifact != nil {
+            outstanding.insert(token)
+            active = (job.id, token, nil)
+            onActivityChange?()
+            imageQueue.async { [weak self, job] in
+                let options = [kCGImageSourceShouldCache: false] as CFDictionary
+                let source = CGImageSourceCreateWithURL(job.url as CFURL, options)
+                let image = source.flatMap { CGImageSourceCreateThumbnailAtIndex($0, 0, [
+                    kCGImageSourceCreateThumbnailFromImageAlways: true,
+                    kCGImageSourceCreateThumbnailWithTransform: true,
+                    kCGImageSourceThumbnailMaxPixelSize: 288,
+                    kCGImageSourceShouldCacheImmediately: true
+                ] as CFDictionary) }
+                Task { @MainActor [weak self, job] in
+                    withExtendedLifetime(job) {}
+                    self?.finished(id: job.id, token: token, image: image)
+                }
+            }
+            return
+        }
         let request = QLThumbnailGenerator.Request(
-            fileAt: job.access.url,
+            fileAt: job.url,
             size: CGSize(width: 96, height: 86),
             scale: min(3, NSScreen.screens.map(\.backingScaleFactor).max() ?? 2),
             representationTypes: .thumbnail
@@ -62,18 +91,25 @@ final class ThumbnailService {
             let image = representation?.cgImage
             withExtendedLifetime(access) {}
             Task { @MainActor [weak self] in
-                guard let self, let active = self.active, active.token == token else { return }
-                self.active = nil
-                self.completion?(active.id, image.map { NSImage(cgImage: $0, size: .zero) })
-                self.startNext()
+                self?.finished(id: job.id, token: token, image: image)
             }
         }
+    }
+
+    private func finished(id: UUID, token: UUID, image: CGImage?) {
+        outstanding.remove(token)
+        if active?.token == token {
+            active = nil
+            completion?(id, image.map { NSImage(cgImage: $0, size: .zero) })
+        }
+        startNext()
+        onActivityChange?()
     }
 
     private func cancelActive() {
         guard let active else { return }
         self.active = nil
-        QLThumbnailGenerator.shared.cancel(active.request)
+        if let request = active.request { QLThumbnailGenerator.shared.cancel(request) }
     }
 
     func cancelAll() {
@@ -128,7 +164,7 @@ final class ShelfTrashView: NSView {
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
-        registerForDraggedTypes([.fileURL])
+        registerForDraggedTypes([.fileURL, .URL])
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
@@ -180,10 +216,11 @@ final class ShelfTrashView: NSView {
 final class DropReceiverView: NSView {
     var onHover: ((Bool) -> Void)?
     var onDrop: (([URL]) -> Bool)?
+    var onBrowserDrop: (([BrowserDropPayload]) -> Bool)?
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
-        registerForDraggedTypes([.fileURL])
+        registerForDraggedTypes(BrowserDropPayload.readableTypes)
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
@@ -193,28 +230,36 @@ final class DropReceiverView: NSView {
     }
 
     override func draggingUpdated(_ sender: any NSDraggingInfo) -> NSDragOperation {
-        let valid = canCopy(sender)
-        onHover?(valid)
-        return valid ? .copy : []
+        let operation = incomingOperation(sender)
+        onHover?(!operation.isEmpty)
+        return operation
     }
 
     override func draggingExited(_ sender: (any NSDraggingInfo)?) { onHover?(false) }
 
     override func prepareForDragOperation(_ sender: any NSDraggingInfo) -> Bool {
-        canCopy(sender)
+        !incomingOperation(sender).isEmpty
     }
 
     override func performDragOperation(_ sender: any NSDraggingInfo) -> Bool {
         defer { draggingExited(sender) }
-        guard canCopy(sender) else { return false }
+        guard !incomingOperation(sender).isEmpty else { return false }
+        if let onBrowserDrop {
+            let payloads = BrowserDropPayload.read(sender.draggingPasteboard)
+            return !payloads.isEmpty && onBrowserDrop(payloads)
+        }
         let urls = fileURLs(from: sender.draggingPasteboard)
         return !urls.isEmpty && onDrop?(urls) == true
     }
 
-    private func canCopy(_ sender: any NSDraggingInfo) -> Bool {
-        // AppKit routes file-URL drags here through registerForDraggedTypes.
-        // Requesting the payload while hovering can block on the source app.
-        !(sender.draggingSource is OutboundDragSourceView) && sender.draggingSourceOperationMask.contains(.copy)
+    private func incomingOperation(_ sender: any NSDraggingInfo) -> NSDragOperation {
+        guard !(sender.draggingSource is OutboundDragSourceView) else { return [] }
+        let offered = sender.draggingSourceOperationMask
+        if offered.contains(.copy) { return .copy }
+        // Some linked photos offer only Link. Inspect declarations, never payload bytes, during hover.
+        if offered.contains(.link), let types = sender.draggingPasteboard.types,
+           !types.contains(.fileURL), types.contains(.URL) || types.contains(.html) { return .link }
+        return []
     }
 
     private func fileURLs(from pasteboard: NSPasteboard) -> [URL] {
@@ -234,9 +279,15 @@ package enum ShelfDragSelection {
     }
 
     @MainActor
-    package static func dragItems(for entries: [ShelfEntry], at point: NSPoint = .zero) -> [NSDraggingItem] {
+    package static func dragItems(for entries: [ShelfEntry], at point: NSPoint = .zero, linkExports: [UUID: OwnedArtifact] = [:], imageArtifacts: [UUID: OwnedArtifact] = [:]) -> [NSDraggingItem] {
         entries.enumerated().map { index, entry in
-            let item = NSDraggingItem(pasteboardWriter: entry.url as NSURL)
+            let writer: any NSPasteboardWriting
+            if entry.kind == .webLink, let artifact = linkExports[entry.id] {
+                writer = LinkPasteboardWriter(url: entry.url, artifact: artifact)
+            } else if let artifact = imageArtifacts[entry.id] {
+                writer = OwnedImagePasteboardWriter(artifact: artifact)
+            } else { writer = entry.url as NSURL }
+            let item = NSDraggingItem(pasteboardWriter: writer)
             if index == 0 {
                 let image = entries.count == 1 ? entry.fileTypeIcon : groupPreview(count: entries.count)
                 let width: CGFloat = entries.count == 1 ? 40 : 76
@@ -267,6 +318,51 @@ package enum ShelfDragSelection {
             label.draw(at: NSPoint(x: rect.midX - textSize.width / 2, y: rect.midY - textSize.height / 2))
             return true
         }
+    }
+}
+
+/// Finder receives a real file promise rather than a short-lived cache URL.
+/// The provider strongly owns its delegate (AppKit's delegate property is weak).
+package class OwnedImagePasteboardWriter: NSFilePromiseProvider {
+    package let artifact: OwnedArtifact
+    private let fulfillment: ArtifactPromiseDelegate
+    package init(artifact: OwnedArtifact) {
+        self.artifact = artifact
+        fulfillment = ArtifactPromiseDelegate(artifact: artifact)
+        super.init()
+        fileType = UTType(filenameExtension: artifact.url.pathExtension)?.identifier ?? UTType.data.identifier
+        delegate = fulfillment
+    }
+}
+
+private final class ArtifactPromiseDelegate: NSObject, NSFilePromiseProviderDelegate, @unchecked Sendable {
+    let artifact: OwnedArtifact
+    private let queue: OperationQueue = {
+        let queue = OperationQueue()
+        queue.qualityOfService = .utility
+        queue.maxConcurrentOperationCount = 1
+        return queue
+    }()
+    init(artifact: OwnedArtifact) { self.artifact = artifact }
+    func filePromiseProvider(_ provider: NSFilePromiseProvider, fileNameForType type: String) -> String {
+        artifact.url.pathExtension == "webloc" ? "Shelf Link.webloc" : "Shelf Image.\(artifact.url.pathExtension)"
+    }
+    func operationQueue(for provider: NSFilePromiseProvider) -> OperationQueue { queue }
+    func filePromiseProvider(_ provider: NSFilePromiseProvider, writePromiseTo url: URL, completionHandler: @escaping ((any Error)?) -> Void) {
+        // Only the destination supplied by AppKit is written. copyItem refuses overwrites.
+        do { try FileManager.default.copyItem(at: artifact.url, to: url); completionHandler(nil) }
+        catch { completionHandler(error) }
+    }
+}
+
+package final class LinkPasteboardWriter: OwnedImagePasteboardWriter {
+    let url: URL
+    package init(url: URL, artifact: OwnedArtifact) { self.url = url; super.init(artifact: artifact) }
+    package override func writableTypes(for pasteboard: NSPasteboard) -> [NSPasteboard.PasteboardType] {
+        [.URL] + super.writableTypes(for: pasteboard)
+    }
+    package override func pasteboardPropertyList(forType type: NSPasteboard.PasteboardType) -> Any? {
+        type == .URL ? url.absoluteString : super.pasteboardPropertyList(forType: type)
     }
 }
 
@@ -312,12 +408,14 @@ final class OutboundDragSourceView: NSView, NSDraggingSource {
         guard let snapshot = store.beginOutbound(entryIDs: entries.map(\.id)) else { return }
         self.mouseDownPoint = nil
         activeSessionID = snapshot.sessionID
-        let items = ShelfDragSelection.dragItems(for: entries, at: convert(event.locationInWindow, from: nil))
+        let exports = store.exportArtifacts(for: snapshot.sessionID)
+        let items = ShelfDragSelection.dragItems(for: entries, at: convert(event.locationInWindow, from: nil), linkExports: exports, imageArtifacts: exports)
         beginDraggingSession(with: items, event: event, source: self)
     }
 
     func draggingSession(_ session: NSDraggingSession, sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation {
-        context == .outsideApplication ? .move : .generic
+        let operation: NSDragOperation = activeSessionID.map { store?.outboundIsCopy($0) == true ? .copy : .move } ?? .move
+        return context == .outsideApplication ? operation : .generic
     }
 
     func draggingSession(_ session: NSDraggingSession, endedAt screenPoint: NSPoint, operation: NSDragOperation) {

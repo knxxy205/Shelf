@@ -8,7 +8,7 @@
   <p>A temporary home for your files, right when you need it.</p>
 
   <p>
-    <a href="https://github.com/knxxy205/Shelf/releases/tag/v0.1.3"><img src="https://img.shields.io/badge/version-0.1.3-294d54?style=flat-square" alt="Version 0.1.3"></a>
+    <a href="https://github.com/knxxy205/Shelf/releases/tag/v0.1.5"><img src="https://img.shields.io/badge/version-0.1.5-294d54?style=flat-square" alt="Version 0.1.5"></a>
     <img src="https://img.shields.io/badge/macOS-14%2B-1d1d1f?style=flat-square" alt="Requires macOS 14 or later">
     <img src="https://img.shields.io/badge/build-Universal-294d54?style=flat-square" alt="Universal build: Intel and Apple Silicon">
     <img src="https://img.shields.io/badge/native-SwiftUI%20%2B%20AppKit-1d1d1f?style=flat-square" alt="Native SwiftUI and AppKit">
@@ -16,12 +16,12 @@
 
   <p>
     <a href="https://shelf-website-ecru.vercel.app/"><strong>Website</strong></a> ·
-    <a href="https://github.com/knxxy205/Shelf/releases/download/v0.1.3/Shelf-0.1.3-universal-local.dmg"><strong>Download for Mac</strong></a> ·
-    <a href="https://github.com/knxxy205/Shelf/releases/tag/v0.1.3">Release notes</a> ·
+    <a href="https://github.com/knxxy205/Shelf/releases/download/v0.1.5/Shelf-0.1.5-universal.dmg"><strong>Download for Mac</strong></a> ·
+    <a href="https://github.com/knxxy205/Shelf/releases/tag/v0.1.5">Release notes</a> ·
     <a href="https://github.com/knxxy205/Shelf/issues">Report an issue</a>
   </p>
 
-  <p><sub>v0.1.3 Developer Preview · Universal DMG · 2.2 MB · macOS Sonoma 14+</sub></p>
+  <p><sub>v0.1.5 Developer Preview · Universal DMG · macOS Sonoma 14+</sub></p>
 </div>
 
 <p align="center">
@@ -47,13 +47,15 @@ Start a file drag in Finder, give the pointer a small left–right shake, and dr
 | **Shake to open** | Summon Shelf while dragging files in Finder, with Low, Medium, or High sensitivity. |
 | **Three Finger Drag** | Use macOS trackpad dragging and shake without holding a physical mouse button. Confirmed on the tested Intel Mac. |
 | **One file or the whole stack** | Drag the center deck for all staged items, or use **Drag One Out** for the front item. |
-| **A deck for local files** | Stage files and folders as references while you move between windows. No cloud upload. |
+| **Local files, links, and images** | Stage files and folders as references, plus browser links and raster images. No cloud upload. |
+| **Pinterest photo import** | For public pins, fetches the largest recognized source available, with a bounded original-size attempt and source-size fallback. |
+| **Sparkle updates** | Check manually or opt into automatic checks; installation waits while Shelf is busy. |
 | **Light and Dark** | Choose either solid appearance in Settings. |
 | **Your preferred setup** | Customize the global shortcut, previews, auto-hide, menu bar visibility, and optional Launch at Login. |
 
 ## Get started
 
-1. **[Download the Universal DMG](https://github.com/knxxy205/Shelf/releases/download/v0.1.3/Shelf-0.1.3-universal-local.dmg).** Quit an older running copy of Shelf before updating.
+1. **[Download the Universal DMG](https://github.com/knxxy205/Shelf/releases/download/v0.1.5/Shelf-0.1.5-universal.dmg).** Quit an older running copy of Shelf before updating.
 2. Open the DMG and drag **Shelf.app** into **Applications**. Replace the previous copy if prompted.
 3. Open Shelf from Applications and complete the one-time setup.
 4. Enable **Shake to open** if you want to summon Shelf during a Finder drag. **Launch at Login** is optional and off by default.
@@ -82,6 +84,12 @@ Then enable **Shake to open** in Shelf. Start dragging files in Finder with thre
 
 Staged items last for the current app session. Quitting clears the shelf; your preferences are saved.
 
+## Update Shelf
+
+The first installation requires the Universal DMG. Later versions can be installed through **Settings → Updates → Check for Updates**. Review the native update dialog and choose to install and relaunch. Shelf waits for active drags and imports to finish before restarting; it keeps staged references intact. Automatic checks can be enabled in Settings.
+
+The updater verifies a signed archive with Ed25519 before installation. This is separate from Apple Developer ID signing and notarization: the current app is ad hoc signed and not notarized.
+
 ## Compatibility & preview status
 
 | | Current status |
@@ -91,23 +99,23 @@ Staged items last for the current app session. Quitting clears the shelf; your p
 | Intel runtime | Tested on macOS 15.7.5 |
 | Apple Silicon runtime | Not yet documented as tested |
 | Signing | Ad hoc; not notarized by Apple |
-| File delivery | Move-only; the destination must accept that operation |
+| File delivery | Local originals move; browser links/images and mixed stacks copy |
 
 Shake testing is focused on Finder. Three Finger Drag has been confirmed on the tested Intel Mac; behavior across other devices and applications still needs validation. Menu bar and shortcut access are available as alternatives.
 
 <details>
 <summary><strong>Verify your download</strong></summary>
 
-The v0.1.3 installer is **2,214,209 bytes**. In the directory containing your download, run:
+The v0.1.5 installer is **3,524,573 bytes**. In the directory containing your download, run:
 
 ```bash
-shasum -a 256 Shelf-0.1.3-universal-local.dmg
+shasum -a 256 Shelf-0.1.5-universal.dmg
 ```
 
 Expected SHA-256:
 
 ```text
-2be11e0cdbec62605bc30e7ba18d8a9043f97da76b7df8bd6e10dc528e9d57b6
+75331e52e92c1e87bccacc2b001c166802b5dddbed4bf3c5b60e44934561d2ee
 ```
 
 </details>

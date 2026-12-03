@@ -1,11 +1,15 @@
 import AppKit
 import ShelfNative
 
-@main
+try await ShelfNativeChecks.main()
+
 struct ShelfNativeChecks {
     @MainActor
     static func main() async throws {
+        try PinterestChecks.run()
+        try await PinterestDownloadChecks.run()
         try checkFinderDragRouting()
+        try await UpdateChecks.run()
         try checkLaunchAtLogin()
         let files = FileManager.default
         let directory = files.temporaryDirectory.appending(path: "shelf-native-checks-\(UUID())", directoryHint: .isDirectory)
@@ -104,6 +108,7 @@ struct ShelfNativeChecks {
         try check(Data(contentsOf: validURL) == png && files.fileExists(atPath: noPreviewURL.path), "original files are unchanged")
         store.hideDidOccur()
         print("PASS: immediate Clear All, outbound completion, and in-app trash with Undo preserve files")
+        try await BrowserChecks.run()
     }
 
     @MainActor

@@ -2,7 +2,11 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$ROOT/Resources/Info.plist")"
+VERSION="${SHELF_APP_VERSION:-$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$ROOT/Resources/Info.plist')}"
+if [[ ! "$VERSION" =~ ^[0-9]+(\.[0-9]+){0,2}$ ]]; then
+  printf 'Invalid SHELF_APP_VERSION\n' >&2
+  exit 2
+fi
 SIGN_IDENTITY="${SHELF_SIGN_IDENTITY:--}"
 SUFFIX=""
 if [[ "$SIGN_IDENTITY" == - ]]; then
