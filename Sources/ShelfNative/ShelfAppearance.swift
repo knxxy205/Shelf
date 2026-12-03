@@ -3,7 +3,10 @@ import ShelfCore
 import SwiftUI
 
 extension ShelfTheme {
-    var title: String { self == .dark ? "Dark" : "Light" }
+    init(effectiveAppearance: NSAppearance?) {
+        self = effectiveAppearance?.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua ? .dark : .light
+    }
+
     var colorScheme: ColorScheme { self == .dark ? .dark : .light }
     var windowAppearance: NSAppearance? { NSAppearance(named: self == .dark ? .darkAqua : .aqua) }
 

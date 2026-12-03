@@ -51,9 +51,9 @@ public struct ShelfPanelView: View {
         .overlay {
             ShelfDropBorder(border: border, isTargeted: store.isDropTargeted, acceptedDropID: store.dropFeedbackID)
         }
-        .sheet(isPresented: $showingBrowser) {
+        .sheet(isPresented: $showingBrowser, onDismiss: { store.setVisibleImageRows([]) }) {
             ShelfBrowserView(store: store)
-                .frame(width: 340, height: min(520, CGFloat(max(1, store.entries.count)) * 56 + 84))
+                .frame(width: 370, height: min(430, max(164, CGFloat(store.entries.count) * 62 + 55)))
                 .environment(\.colorScheme, theme.colorScheme)
         }
         .environment(\.colorScheme, theme.colorScheme)
@@ -63,6 +63,9 @@ public struct ShelfPanelView: View {
         .onChange(of: store.hasPendingImports) { _, _ in hideIfEmpty() }
         .onChange(of: showingBrowser) { _, _ in hideIfEmpty() }
         .onChange(of: store.hideWhenEmpty) { _, _ in hideIfEmpty() }
+        .onChange(of: store.panelVisible) { _, isVisible in
+            if !isVisible { showingBrowser = false }
+        }
     }
 
     private func hideIfEmpty() {
@@ -143,13 +146,14 @@ public struct ShelfPanelView: View {
     }
 
     private var emptyHint: String {
-        if store.shakeMonitoring { return "Shake a file in Finder to open Shelf" }
+        if store.shakeMonitoring { return "Shake while dragging to open Shelf" }
         return store.canHideMenuBar ? "Open Shelf with \(store.shortcut.displayName)" : "Open Shelf from the menu bar"
     }
 
     private var emptyPresentation: (symbol: String, title: String, detail: String) {
         if store.isDropTargeted { return ("tray.and.arrow.down.fill", "Release to add to Shelf", "Files, web links, and images") }
-        if store.hasPendingImports { return ("hourglass", "Adding to Shelf…", store.statusMessage ?? "Preparing your items") }
+        if store.hasPendingImports { return ("hourglass", "Adding to Shelf…", store.browserImportActivity?.message ?? "Preparing your items") }
+        if case let .failed(issue) = store.browserImportNotice { return ("exclamationmark.circle", "Image not added", issue.message) }
         if let message = store.statusMessage { return ("info.circle", "Shelf is empty", message) }
         return ("tray.and.arrow.down", "Drop items here", "Files, web links, and images")
     }
@@ -168,7 +172,7 @@ public struct ShelfPanelView: View {
                     .font(.system(size: 14, weight: .semibold))
                 Text(presentation.detail)
                     .font(.system(size: 11))
-                    .foregroundStyle(store.statusMessage == nil ? secondary : foreground)
+                    .foregroundStyle(store.statusMessage == nil && store.browserImportNotice == nil ? secondary : foreground)
                     .frame(maxWidth: 193)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -201,6 +205,11 @@ public struct ShelfPanelView: View {
 
     private var deckCaption: (symbol: String, text: String) {
         if store.isDropTargeted { return ("tray.and.arrow.down.fill", "Release to add to Shelf") }
+        if let activity = store.browserImportActivity { return ("hourglass", activity.message) }
+        if let notice = store.browserImportNotice {
+            if case .failed = notice { return ("exclamationmark.circle", notice.message) }
+            return ("checkmark.circle", notice.message)
+        }
         if let message = store.statusMessage { return ("info.circle", message) }
         if store.hasPendingImports { return ("hourglass", "Adding to Shelf…") }
         return ("hand.draw", store.copiesAll ? "Drag to Copy All" : "Drag to Move All")
@@ -216,7 +225,7 @@ public struct ShelfPanelView: View {
                     let caption = deckCaption
                     Label(caption.text, systemImage: caption.symbol)
                         .font(.system(size: 10, weight: .medium))
-                        .foregroundStyle(store.isDropTargeted ? Color.accentColor : store.statusMessage != nil ? foreground : secondary)
+                        .foregroundStyle(store.isDropTargeted ? Color.accentColor : store.statusMessage != nil || store.browserImportNotice != nil ? foreground : secondary)
                         .lineLimit(3)
                         .padding(.horizontal, 14)
                         .frame(height: 38)
@@ -262,12 +271,13 @@ public struct ShelfPanelView: View {
     }
 
     private var deckDragArea: some View {
-        ZStack {
+        let rearEntries = store.deckPreviewEntries
+        return ZStack {
             if store.entries.count > 2 {
-                backCard(angle: -12, x: -24, y: -3)
+                backCard(entry: rearEntries.dropFirst().first, angle: -12, x: -24, y: -3)
             }
             if store.entries.count > 1 {
-                backCard(angle: 11, x: store.entries.count > 2 ? 24 : 17, y: -4)
+                backCard(entry: rearEntries.first, angle: 11, x: 24, y: -4)
             }
             if let front = store.frontEntry {
                 FileCardView(entry: front, image: store.thumbnails[front.id], theme: theme)
@@ -287,21 +297,27 @@ public struct ShelfPanelView: View {
                 .accessibilityElement()
                 .accessibilityLabel("\(store.copiesAll ? "Copy All" : "Move All"), \(countLabel)")
                 .accessibilityValue(store.frontEntry.map { "Front card, \($0.kind == .webLink ? $0.url.absoluteString : $0.displayName)" } ?? "")
-                .accessibilityHint(store.copiesAll ? "Drag to copy all items. Cards remain on Shelf." : "Drag to move all items. Activate to browse them.")
-                .help(store.copiesAll ? "Copy All. Mixed decks copy local files too; cards stay on Shelf." : "Move All")
+                .accessibilityHint(store.copiesAll ? "Drag to copy all items. Activate to browse them." : "Drag to move all items. Activate to browse them.")
+                .help(store.copiesAll ? "Copy All. Cards leave Shelf after the destination accepts the drop." : "Move All")
                 .accessibilityAddTraits(.isButton)
                 .accessibilityAction { openBrowser() }
         }
         .onHover { deckHovered = $0 }
     }
 
-    private func backCard(angle: Double, x: CGFloat, y: CGFloat) -> some View {
-        RoundedRectangle(cornerRadius: 10)
-            .fill(theme.inset)
-            .overlay { RoundedRectangle(cornerRadius: 10).strokeBorder(border) }
-            .frame(width: 116, height: 162)
-            .rotationEffect(.degrees(angle))
-            .offset(x: x, y: y)
+    private func backCard(entry: ShelfEntry?, angle: Double, x: CGFloat, y: CGFloat) -> some View {
+        Group {
+            if store.showFilePreviews, let entry, let image = store.thumbnails[entry.id] {
+                FileCardView(entry: entry, image: image, theme: theme, fillsPhoto: true)
+            } else {
+                let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+                shape.fill(theme.inset)
+                    .overlay { shape.strokeBorder(border) }
+                    .frame(width: 116, height: 162)
+            }
+        }
+        .rotationEffect(.degrees(angle))
+        .offset(x: x, y: y)
     }
 
     private func openBrowser() { showingBrowser = true }
@@ -384,6 +400,7 @@ private struct FileCardView: View {
     let entry: ShelfEntry
     let image: NSImage?
     let theme: ShelfTheme
+    var fillsPhoto = false
 
     private var isImage: Bool {
         entry.kind == .ownedImage || (!entry.isDirectory && UTType(filenameExtension: entry.url.pathExtension)?.conforms(to: .image) == true)
@@ -409,8 +426,9 @@ private struct FileCardView: View {
                         theme.inset
                         if let image {
                             Image(nsImage: image).resizable()
-                                .aspectRatio(contentMode: isImage ? .fill : .fit)
-                                .frame(width: 116, height: 109)
+                                .aspectRatio(contentMode: fillsPhoto ? .fill : .fit)
+                                .frame(width: fillsPhoto ? 116 : 112, height: fillsPhoto ? 106 : 104)
+                                .clipped()
                         } else if isImage {
                             Image(systemName: "photo").font(.system(size: 29)).foregroundStyle(.secondary)
                         } else {
@@ -418,12 +436,12 @@ private struct FileCardView: View {
                                 .frame(width: 54, height: 54)
                         }
                     }
-                    .frame(width: 116, height: 109)
+                    .frame(width: 116, height: 106)
                     .clipped()
-                    VStack(alignment: .leading, spacing: 4) {
+                    VStack(alignment: .leading, spacing: 3) {
                         Text(entry.displayName).font(.system(size: 11, weight: .semibold))
-                            .lineLimit(1).truncationMode(.middle)
-                        Text(fileDetail).font(.system(size: 9)).foregroundStyle(.secondary)
+                            .lineLimit(2).truncationMode(.tail)
+                        Text(fileDetail).font(.system(size: 10)).foregroundStyle(.secondary)
                             .lineLimit(1)
                     }
                     .padding(.horizontal, 9)
@@ -457,90 +475,142 @@ private struct FileCardView: View {
     }
 }
 
+private struct VisibleImageRows: PreferenceKey {
+    static let defaultValue: Set<UUID> = []
+
+    static func reduce(value: inout Set<UUID>, nextValue: () -> Set<UUID>) {
+        value.formUnion(nextValue())
+    }
+}
+
 private struct ShelfBrowserView: View {
     @ObservedObject var store: ShelfStore
     @Environment(\.dismiss) private var dismiss
+    private let viewport = "shelf-items-viewport"
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                Text("Shelf Items").font(.headline)
+                Text(store.entries.count, format: .number)
+                    .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                Spacer()
+                Button("Done") { dismiss() }.keyboardShortcut(.defaultAction)
+            }
+            .padding(.horizontal, 16)
+            .frame(height: 46)
+            Divider()
+            if store.entries.isEmpty {
+                ContentUnavailableView("Shelf is empty", systemImage: "tray", description: Text("Drop files onto Shelf to stage them."))
+            } else {
+                GeometryReader { geometry in
+                    let bounds = CGRect(origin: .zero, size: geometry.size)
+                    ScrollView {
+                        LazyVStack(spacing: 2) {
+                            ForEach(store.entries) { entry in
+                                row(for: entry)
+                                    .background {
+                                        if entry.kind == .ownedImage {
+                                            GeometryReader { row in
+                                                let frame = row.frame(in: .named(viewport))
+                                                Color.clear.preference(key: VisibleImageRows.self, value: bounds.intersects(frame) ? [entry.id] : [])
+                                            }
+                                        }
+                                    }
+                            }
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                    }
+                    .coordinateSpace(name: viewport)
+                    .onPreferenceChange(VisibleImageRows.self) { ids in
+                        store.setVisibleImageRows(ids)
+                    }
+                }
+            }
+        }
+        .background(store.theme.canvas)
+    }
+
+    private func row(for entry: ShelfEntry) -> some View {
+        let link = entry.kind == .webLink ? LinkCaption(entry) : nil
+        let selected = store.frontEntry?.id == entry.id
+        let title = link?.title ?? entry.displayName
+        let detail = link?.detail ?? rowSource(for: entry)
+        return HStack(spacing: 8) {
+            Button {
+                store.select(entry.id)
+                dismiss()
+            } label: {
+                HStack(spacing: 10) {
+                    rowIcon(for: entry)
+                        .frame(width: 44, height: 44)
+                        .background(store.theme.inset, in: RoundedRectangle(cornerRadius: 6))
+                        .clipShape(RoundedRectangle(cornerRadius: 6))
+                        .accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(title).font(.subheadline.weight(.medium)).lineLimit(2)
+                        if let detail {
+                            Text(detail).font(.caption).foregroundStyle(.secondary)
+                                .lineLimit(1).truncationMode(.middle)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    if selected {
+                        Image(systemName: "checkmark.circle.fill").foregroundStyle(Color.accentColor)
+                            .accessibilityHidden(true)
+                    }
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(title)
+            .accessibilityAddTraits(selected ? .isSelected : [])
+            .accessibilityHint("Bring this item to the front")
+            .help(entry.kind == .webLink ? entry.url.absoluteString : entry.displayName)
+            Menu {
+                rowActions(for: entry)
+            } label: {
+                Image(systemName: "ellipsis").frame(width: 24, height: 28)
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .accessibilityLabel("Actions for \(title)")
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
+        .background(selected ? Color.accentColor.opacity(0.10) : Color.clear, in: RoundedRectangle(cornerRadius: 8))
+        .contextMenu { rowActions(for: entry) }
+    }
+
+    @ViewBuilder
+    private func rowActions(for entry: ShelfEntry) -> some View {
+        Button("Bring to front") { store.select(entry.id); dismiss() }
+        Button(entry.kind == .webLink ? "Open Link" : "Reveal in Finder") { store.revealInFinder(entry) }
+        Divider()
+        Button("Remove from Shelf", role: .destructive) { store.remove(entry.id) }
+    }
 
     @ViewBuilder
     private func rowIcon(for entry: ShelfEntry) -> some View {
         if entry.kind == .webLink {
-            Image(systemName: "link").font(.system(size: 15, weight: .medium))
+            Image(systemName: "link").font(.system(size: 17, weight: .medium))
                 .foregroundStyle(Color.accentColor)
         } else if let image = store.thumbnails[entry.id] {
             Image(nsImage: image).resizable().scaledToFit()
         } else if entry.kind == .ownedImage {
             Image(systemName: "photo").foregroundStyle(.secondary)
         } else {
-            Image(nsImage: entry.fileTypeIcon).resizable().scaledToFit()
+            Image(nsImage: entry.fileTypeIcon).resizable().scaledToFit().padding(7)
         }
     }
 
     private func rowSource(for entry: ShelfEntry) -> String? {
         switch entry.kind {
-        case .webLink: return nil
-        case .ownedImage: return entry.sourceURL?.absoluteString ?? "Browser image"
-        case .local: return entry.url.deletingLastPathComponent().path
+        case .webLink: nil
+        case .ownedImage: entry.sourceURL?.host ?? "Browser image"
+        case .local: entry.url.deletingLastPathComponent().lastPathComponent
         }
-    }
-
-    var body: some View {
-        VStack(spacing: 0) {
-            HStack {
-                Text("Shelf Items").font(.system(size: 16, weight: .semibold))
-                Spacer()
-                Button("Done") { dismiss() }.keyboardShortcut(.defaultAction)
-            }.padding(16)
-            if store.entries.isEmpty {
-                ContentUnavailableView("Shelf is empty", systemImage: "tray", description: Text("Drop files onto Shelf to stage them."))
-            } else {
-                List {
-                    ForEach(store.entries) { entry in
-                        HStack(spacing: 10) {
-                            Button {
-                                store.select(entry.id)
-                                dismiss()
-                            } label: {
-                                HStack(spacing: 10) {
-                                    rowIcon(for: entry)
-                                        .frame(width: 30, height: 30)
-                                        .accessibilityHidden(true)
-                                    let link = entry.kind == .webLink ? LinkCaption(entry) : nil
-                                    VStack(alignment: .leading, spacing: 3) {
-                                        Text(link?.title ?? entry.displayName).lineLimit(1).truncationMode(.middle)
-                                        if let detail = link?.detail ?? rowSource(for: entry) {
-                                            Text(detail).font(.caption).foregroundStyle(.secondary)
-                                                .lineLimit(1).truncationMode(.middle)
-                                        }
-                                    }
-                                    Spacer(minLength: 0)
-                                    if entry.id == store.frontEntry?.id {
-                                        Image(systemName: "checkmark.circle.fill").foregroundStyle(Color.accentColor)
-                                            .accessibilityLabel("Front card")
-                                    }
-                                }
-                                .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityHint("Bring this item to the front")
-                            .help(entry.kind == .webLink ? entry.url.absoluteString : entry.displayName)
-                            Menu {
-                                Button("Bring to front") { store.select(entry.id); dismiss() }
-                                Button(entry.kind == .webLink ? "Open Link" : "Reveal in Finder") { store.revealInFinder(entry) }
-                                Divider()
-                                Button("Remove from Shelf", role: .destructive) { store.remove(entry.id) }
-                            } label: { Image(systemName: "ellipsis") }
-                            .menuStyle(.borderlessButton)
-                        }
-                        .contentShape(Rectangle())
-                        .contextMenu {
-                            Button("Bring to front") { store.select(entry.id); dismiss() }
-                            Button(entry.kind == .webLink ? "Open Link" : "Reveal in Finder") { store.revealInFinder(entry) }
-                            Button("Remove from Shelf", role: .destructive) { store.remove(entry.id) }
-                        }
-                    }
-                }.listStyle(.plain).scrollContentBackground(.hidden)
-            }
-        }
-        .background(store.theme.canvas)
     }
 }

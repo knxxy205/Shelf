@@ -210,6 +210,24 @@ public enum ShelfTheme: String, CaseIterable, Codable, Sendable {
     case dark
 }
 
+package enum ShelfAppearancePreference: String, CaseIterable, Sendable {
+    case system
+    case light
+    case dark
+
+    package init(savedValue: String?) {
+        self = savedValue == "liquidGlass" ? .dark : Self(rawValue: savedValue ?? "") ?? .system
+    }
+
+    package func resolve(systemTheme: ShelfTheme) -> ShelfTheme {
+        switch self {
+        case .system: systemTheme
+        case .light: .light
+        case .dark: .dark
+        }
+    }
+}
+
 public struct ShelfPoint: Equatable, Sendable {
     public var x: Double
     public var y: Double

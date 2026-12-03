@@ -2,7 +2,9 @@ import Foundation
 
 /// Public Pinterest photo resolution only. No browser session, script execution or API keys.
 package enum PinterestImageResolver {
-    package static let metadataLimit = 512 * 1024
+    package static let metadataLimit = 2 * 1024 * 1024
+    private static let headClose = Array("</head>".utf8)
+    private static let pinPreloadMarker = Data("pin-image-preload".utf8)
     private static let pinterestDomains = ["pinterest.com", "pinterest.co.uk", "pinterest.ca", "pinterest.fr", "pinterest.de", "pinterest.es", "pinterest.it", "pinterest.com.au", "pinterest.jp", "pinterest.co.kr", "pinterest.com.mx", "pinterest.com.br"]
 
     private static func isPinterestHost(_ host: String) -> Bool {
@@ -65,22 +67,75 @@ package enum PinterestImageResolver {
         return src.flatMap(remote)
     }
 
+    /// Scan only newly appended bytes, plus enough overlap for the closing tag.
+    static func endOfHead(in data: Data, previousCount: Int = 0) -> Int? {
+        let last = data.endIndex - headClose.count
+        let first = max(data.startIndex, data.startIndex + previousCount - headClose.count + 1)
+        guard first <= last else { return nil }
+        for index in first...last where data[index] == headClose[0] {
+            if headClose.indices.allSatisfy({ offset in
+                let byte = data[index + offset]
+                let lower = (65...90).contains(byte) ? byte + 32 : byte
+                return lower == headClose[offset]
+            }) { return index + headClose.count }
+        }
+        return nil
+    }
+
     package static func imageInPage(_ data: Data, page: URL) -> URL? {
-        guard isPin(page), data.count <= metadataLimit, let html = String(data: data, encoding: .utf8),
-              html.range(of: "<!ENTITY", options: .caseInsensitive) == nil else { return nil }
-        // Permit ordinary HTML5 doctype; reject any remaining declaration before libxml.
-        let clean = html.replacingOccurrences(of: "<!doctype\\s+html\\s*>", with: "", options: [.regularExpression, .caseInsensitive])
-        guard clean.range(of: "<!DOCTYPE", options: .caseInsensitive) == nil,
-              let document = try? XMLDocument(data: Data(clean.utf8), options: [.documentTidyHTML, .nodeLoadExternalEntitiesNever]),
+        guard isPin(page), data.count <= metadataLimit else { return nil }
+        guard let end = endOfHead(in: data) else { return nil }
+        return imageInHead(data[..<end], page: page) ?? imageInStreamedMetadata(data, page: page)
+    }
+
+    static func imageInHead(_ data: Data, page: URL) -> URL? {
+        guard isPin(page), let document = inertDocument(data),
               let nodes = try? document.nodes(forXPath: "//head/meta") else { return nil }
         var images: [String: URL] = [:]
         for case let meta as XMLElement in nodes.prefix(256) {
             let key = (meta.attribute(forName: "property")?.stringValue ?? meta.attribute(forName: "name")?.stringValue ?? "").lowercased()
             guard ["og:image:secure_url", "og:image", "twitter:image", "twitter:image:src"].contains(key), images[key] == nil,
-                  let raw = meta.attribute(forName: "content")?.stringValue,
-                  let url = URL(string: raw, relativeTo: page)?.absoluteURL, isImage(url) else { continue }
-            images[key] = url
+                  let image = imageURL(meta.attribute(forName: "content")?.stringValue, page: page) else { continue }
+            images[key] = image
         }
         return images["og:image:secure_url"] ?? images["og:image"] ?? images["twitter:image"] ?? images["twitter:image:src"]
+    }
+
+    static func imageInStreamedMetadata(_ data: Data, page: URL) -> URL? {
+        guard let expectedID = pinID(page), data.range(of: pinPreloadMarker) != nil,
+              let document = inertDocument(data) else { return nil }
+        // Pinterest can stream its primary metadata after </head>. HTML repair may
+        // move those nodes into the head. Require the pin's own identity and an
+        // exact match between its declared photo and dedicated preload. Ordinary
+        // image tags/preloads (including recommendations) are not candidates.
+        func attribute(_ name: String, at query: String) -> String? {
+            guard let nodes = try? document.nodes(forXPath: query), nodes.count == 1,
+                  let element = nodes.first as? XMLElement else { return nil }
+            return element.attribute(forName: name)?.stringValue
+        }
+        guard let identity = attribute("content", at: "//meta[@property='og:url' and @data-app='true']"),
+              let identified = URL(string: identity), pinID(identified) == expectedID,
+              let image = imageURL(attribute("content", at: "//meta[@property='og:image' and @data-app='true']"), page: page),
+              let preload = imageURL(attribute("href", at: "//link[@id='pin-image-preload' and @as='image' and @rel='preload']"), page: page),
+              image == preload else { return nil }
+        return image
+    }
+
+    private static func pinID(_ url: URL) -> String? {
+        guard isPin(url), url.host?.lowercased() != "pin.it" else { return nil }
+        return url.lastPathComponent.split(separator: "-").last.map(String.init)
+    }
+
+    private static func imageURL(_ raw: String?, page: URL) -> URL? {
+        guard let raw, let url = URL(string: raw, relativeTo: page)?.absoluteURL, isImage(url) else { return nil }
+        return url
+    }
+
+    private static func inertDocument(_ data: Data) -> XMLDocument? {
+        guard data.count <= metadataLimit, let html = String(data: data, encoding: .utf8),
+              html.range(of: "<!ENTITY", options: .caseInsensitive) == nil else { return nil }
+        let clean = html.replacingOccurrences(of: "<!doctype\\s+html\\s*>", with: "", options: [.regularExpression, .caseInsensitive])
+        guard clean.range(of: "<!DOCTYPE", options: .caseInsensitive) == nil else { return nil }
+        return try? XMLDocument(data: Data(clean.utf8), options: [.documentTidyHTML, .nodeLoadExternalEntitiesNever])
     }
 }

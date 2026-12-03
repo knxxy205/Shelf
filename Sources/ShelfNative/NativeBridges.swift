@@ -33,24 +33,26 @@ final class ThumbnailService {
         let id: UUID
         let access: ShelfFileAccess?
         let artifact: OwnedArtifact?
+        let maxPixels: Int
         var url: URL { artifact?.url ?? access!.url }
     }
 
-    private var active: (id: UUID, token: UUID, request: QLThumbnailGenerator.Request?)?
+    private var active: (id: UUID, maxPixels: Int, token: UUID, request: QLThumbnailGenerator.Request?)?
     private lazy var imageQueue = DispatchQueue(label: "app.shelf.mac.image-preview", qos: .utility)
     private var outstanding: Set<UUID> = []
     var hasWork: Bool { !outstanding.isEmpty || active != nil }
     var onActivityChange: (() -> Void)?
     private var pending: [Job] = []
-    private var completion: ((UUID, NSImage?) -> Void)?
+    private var completion: ((UUID, Int, NSImage?, Int) -> Void)?
 
-    func update(entries: [ShelfEntry], access: [UUID: ShelfFileAccess], artifacts: [UUID: OwnedArtifact] = [:], completion: @escaping (UUID, NSImage?) -> Void) {
+    func update(entries: [ShelfEntry], maxPixelsByID: [UUID: Int], access: [UUID: ShelfFileAccess], artifacts: [UUID: OwnedArtifact], completion: @escaping (UUID, Int, NSImage?, Int) -> Void) {
         self.completion = completion
-        if let active, !entries.contains(where: { $0.id == active.id }) { cancelActive() }
+        if let active, maxPixelsByID[active.id] != active.maxPixels || !entries.contains(where: { $0.id == active.id }) { cancelActive() }
         pending = entries.compactMap { entry in
             guard active?.id != entry.id, !entry.isDirectory, entry.kind != .webLink,
+                  let maxPixels = maxPixelsByID[entry.id],
                   access[entry.id] != nil || artifacts[entry.id] != nil else { return nil }
-            return Job(id: entry.id, access: access[entry.id], artifact: artifacts[entry.id])
+            return Job(id: entry.id, access: access[entry.id], artifact: artifacts[entry.id], maxPixels: maxPixels)
         }
         startNext()
     }
@@ -61,7 +63,7 @@ final class ThumbnailService {
         let token = UUID()
         if job.artifact != nil {
             outstanding.insert(token)
-            active = (job.id, token, nil)
+            active = (job.id, job.maxPixels, token, nil)
             onActivityChange?()
             imageQueue.async { [weak self, job] in
                 let options = [kCGImageSourceShouldCache: false] as CFDictionary
@@ -69,12 +71,12 @@ final class ThumbnailService {
                 let image = source.flatMap { CGImageSourceCreateThumbnailAtIndex($0, 0, [
                     kCGImageSourceCreateThumbnailFromImageAlways: true,
                     kCGImageSourceCreateThumbnailWithTransform: true,
-                    kCGImageSourceThumbnailMaxPixelSize: 288,
+                    kCGImageSourceThumbnailMaxPixelSize: job.maxPixels,
                     kCGImageSourceShouldCacheImmediately: true
                 ] as CFDictionary) }
                 Task { @MainActor [weak self, job] in
                     withExtendedLifetime(job) {}
-                    self?.finished(id: job.id, token: token, image: image)
+                    self?.finished(id: job.id, maxPixels: job.maxPixels, token: token, image: image)
                 }
             }
             return
@@ -85,22 +87,27 @@ final class ThumbnailService {
             scale: min(3, NSScreen.screens.map(\.backingScaleFactor).max() ?? 2),
             representationTypes: .thumbnail
         )
-        active = (job.id, token, request)
-        QLThumbnailGenerator.shared.generateBestRepresentation(for: request) { @Sendable [weak self, access = job.access] representation, _ in
+        active = (job.id, job.maxPixels, token, request)
+        QLThumbnailGenerator.shared.generateBestRepresentation(for: request) { @Sendable [weak self, job] representation, _ in
             // Quick Look invokes this closure on its own queue. Only the CGImage crosses to MainActor.
             let image = representation?.cgImage
-            withExtendedLifetime(access) {}
+            withExtendedLifetime(job.access) {}
             Task { @MainActor [weak self] in
-                self?.finished(id: job.id, token: token, image: image)
+                self?.finished(id: job.id, maxPixels: job.maxPixels, token: token, image: image)
             }
         }
     }
 
-    private func finished(id: UUID, token: UUID, image: CGImage?) {
+    private func finished(id: UUID, maxPixels: Int, token: UUID, image: CGImage?) {
         outstanding.remove(token)
         if active?.token == token {
             active = nil
-            completion?(id, image.map { NSImage(cgImage: $0, size: .zero) })
+            let cost = image.map { $0.bytesPerRow.multipliedReportingOverflow(by: $0.height) }
+            if let image, let cost, !cost.overflow {
+                completion?(id, maxPixels, NSImage(cgImage: image, size: .zero), cost.partialValue)
+            } else {
+                completion?(id, maxPixels, nil, 0)
+            }
         }
         startNext()
         onActivityChange?()
@@ -226,7 +233,8 @@ final class DropReceiverView: NSView {
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
     override func draggingEntered(_ sender: any NSDraggingInfo) -> NSDragOperation {
-        draggingUpdated(sender)
+        BrowserDragDiagnostics.recordDestination(sender, label: "entered")
+        return draggingUpdated(sender)
     }
 
     override func draggingUpdated(_ sender: any NSDraggingInfo) -> NSDragOperation {
@@ -246,7 +254,9 @@ final class DropReceiverView: NSView {
         guard !incomingOperation(sender).isEmpty else { return false }
         if let onBrowserDrop {
             let payloads = BrowserDropPayload.read(sender.draggingPasteboard)
-            return !payloads.isEmpty && onBrowserDrop(payloads)
+            let accepted = !payloads.isEmpty && onBrowserDrop(payloads)
+            BrowserDragDiagnostics.recordDestination(sender, label: accepted ? "accepted" : "rejected")
+            return accepted
         }
         let urls = fileURLs(from: sender.draggingPasteboard)
         return !urls.isEmpty && onDrop?(urls) == true
@@ -258,7 +268,8 @@ final class DropReceiverView: NSView {
         if offered.contains(.copy) { return .copy }
         // Some linked photos offer only Link. Inspect declarations, never payload bytes, during hover.
         if offered.contains(.link), let types = sender.draggingPasteboard.types,
-           !types.contains(.fileURL), types.contains(.URL) || types.contains(.html) { return .link }
+           !types.contains(.fileURL),
+           !BrowserDropPayload.webURLTypes.isDisjoint(with: types) || types.contains(.html) { return .link }
         return []
     }
 

@@ -86,7 +86,7 @@ struct OnboardingView: View {
                     Toggle(isOn: $store.shakeEnabled) {
                         preferenceLabel("Shake to open", detail: store.shakeEnabled && !store.shakeMonitoring
                             ? "Mouse monitoring is unavailable."
-                            : "Try while dragging files from Finder.")
+                            : "Finder files and supported browser links or photos.")
                     }
                     .frame(minHeight: 50)
                     Divider()

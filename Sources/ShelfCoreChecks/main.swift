@@ -251,6 +251,22 @@ enum ShelfCoreChecks {
         expect(trace(&expired, from: 6.82, count: 16, pressed: false, dragEvents: true) == ignored,
                "an expired idle snapshot cannot qualify the first generation")
 
+        var browserLate = ShakeDragGate(allowsLatchedGeneration: false)
+        _ = browserLate.idleMove(timestamp: 7, observedAt: 7.01) { (16, false, 7.02) }
+        browserLate.nativeDrag(timestamp: 8.1, observedAt: 8.17) { 17 }
+        expect(trace(&browserLate, from: 8.18, count: 17, pressed: false, dragEvents: true) == shake,
+               "a browser can publish before the first observed callback after a short pause over the drag source")
+        browserLate.mouseUp(timestamp: 8.5)
+        browserLate.nativeDrag(timestamp: 8.6, observedAt: 8.61) { 17 }
+        expect(trace(&browserLate, from: 8.62, count: 17, pressed: true) == ignored,
+               "release clears the earlier baseline and prevents reuse of the last drag board")
+
+        var browserExpired = ShakeDragGate(allowsLatchedGeneration: false)
+        _ = browserExpired.idleMove(timestamp: 9, observedAt: 9.01) { (17, false, 9.02) }
+        browserExpired.nativeDrag(timestamp: 12, observedAt: 12.01) { 18 }
+        expect(trace(&browserExpired, from: 12.02, count: 18, pressed: true) == ignored,
+               "a browser's old observation cannot qualify an already-published generation")
+
         var mixed = ShakeDragGate()
         mixed.mouseDown(changeCount: 20, timestamp: 10)
         for (index, x) in positions.enumerated() {

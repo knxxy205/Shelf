@@ -9,6 +9,7 @@ struct ShelfNativeChecks {
         try PinterestChecks.run()
         try await PinterestDownloadChecks.run()
         try checkFinderDragRouting()
+        try BrowserShakeChecks.run()
         try await UpdateChecks.run()
         try checkLaunchAtLogin()
         let files = FileManager.default
@@ -27,8 +28,8 @@ struct ShelfNativeChecks {
         defer { defaults.removePersistentDomain(forName: suite) }
         defaults.set("liquidGlass", forKey: "Shelf.theme")
         defaults.set(Data("{}".utf8), forKey: "Shelf.shortcut")
-        let store = ShelfStore(defaults: defaults)
-        try check(store.theme == .dark && defaults.string(forKey: "Shelf.theme") == "dark", "old Glass preference migrates to Dark")
+        let store = ShelfStore(defaults: defaults, systemTheme: .light)
+        try check(store.appearancePreference == .dark && store.theme == .dark && defaults.string(forKey: "Shelf.theme") == "dark", "old Glass preference migrates to explicit Dark")
         try check(store.shortcut == .standard, "invalid shortcut falls back to Option–S")
         store.onShortcutReplacement = { _ in false }
         try check(!store.replaceShortcut(with: .standard) && defaults.data(forKey: "Shelf.shortcut") == Data("{}".utf8), "a failed shortcut registration leaves saved settings intact")
@@ -51,6 +52,7 @@ struct ShelfNativeChecks {
         let invalid = try require(store.entries.first(where: { $0.url == noPreviewURL }), "non-previewable entry exists")
         try await waitForThumbnailAttempt(invalid.id, in: store)
         store.select(valid.id)
+        try checkAppearance(store: store, defaults: defaults)
         try await waitForThumbnail(valid.id, in: store)
         print("PASS: Quick Look callback completed after a failed preview and returned a real PNG thumbnail")
 
@@ -109,6 +111,41 @@ struct ShelfNativeChecks {
         store.hideDidOccur()
         print("PASS: immediate Clear All, outbound completion, and in-app trash with Undo preserve files")
         try await BrowserChecks.run()
+    }
+
+    @MainActor
+    private static func checkAppearance(store: ShelfStore, defaults: UserDefaults) throws {
+        let key = "Shelf.theme"
+        let entries = store.entries
+        let selected = store.selectedEntryID
+        store.appearancePreference = .system
+        try check(store.theme == .light && defaults.string(forKey: key) == "system", "System resolves to the current light theme")
+        store.updateSystemTheme(.dark)
+        try check(store.theme == .dark && defaults.string(forKey: key) == "system", "System follows Dark without changing the saved preference")
+        store.updateSystemTheme(.light)
+        try check(store.theme == .light && store.entries == entries && store.selectedEntryID == selected, "live appearance preserves the deck and selection")
+        try check(ShelfStore(defaults: defaults, systemTheme: .dark).theme == .dark, "relaunch resolves saved System using the new system appearance")
+
+        store.appearancePreference = .light
+        store.updateSystemTheme(.dark)
+        try check(store.theme == .light && defaults.string(forKey: key) == "light", "explicit Light stays pinned")
+        store.appearancePreference = .dark
+        store.updateSystemTheme(.light)
+        try check(store.theme == .dark && defaults.string(forKey: key) == "dark", "explicit Dark stays pinned")
+
+        let suite = "app.shelf.appearance-checks.\(UUID())"
+        let migration = try require(UserDefaults(suiteName: suite), "isolated migration preferences")
+        defer { migration.removePersistentDomain(forName: suite) }
+        for value in [nil, "macOS", "unknown"] as [String?] {
+            migration.set(value, forKey: key)
+            let restored = ShelfStore(defaults: migration, systemTheme: .dark)
+            try check(restored.appearancePreference == .system && restored.theme == .dark, "missing, legacy macOS, and invalid settings resolve to System")
+        }
+        migration.set("light", forKey: key)
+        try check(ShelfStore(defaults: migration, systemTheme: .dark).theme == .light, "saved Light survives migration")
+        migration.set("dark", forKey: key)
+        try check(ShelfStore(defaults: migration, systemTheme: .light).theme == .dark, "saved Dark survives migration")
+        print("PASS: System appearance migration, live palette, pinned overrides, persistence, and deck stability")
     }
 
     @MainActor
@@ -204,7 +241,7 @@ struct ShelfNativeChecks {
             for attempt in 0..<10 {
                 var summons = 0
                 var finderActive = false
-                let monitor = ShakeMonitor(pasteboard: board, finderIsFrontmost: { finderActive }) {
+                let monitor = ShakeMonitor(pasteboard: board, finderIsFrontmost: { finderActive }, browserPID: { nil }) {
                     summons += 1
                     return true
                 }

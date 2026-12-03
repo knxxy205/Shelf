@@ -19,7 +19,11 @@ enum PinterestDownloadChecks {
         guard image.absoluteString == "https://i.pinimg.com/736x/ab/cd/ef/abcdef.jpg", !artifacts.hasLeases else {
             throw Failure(message: "metadata transfer did not yield declared photo and release its lease")
         }
-        for id in ["124", "125", "126"] {
+        let streamed = try await PinterestPageDownload(artifacts: artifacts, configuration: config).run(URL(string: "https://id.pinterest.com/pin/128/")!)
+        guard streamed == image, !artifacts.hasLeases else {
+            throw Failure(message: "late public Pinterest metadata was lost or leaked its transfer lease")
+        }
+        for id in ["124", "125", "126", "129", "130"] {
             do {
                 _ = try await PinterestPageDownload(artifacts: artifacts, configuration: config).run(URL(string: "https://id.pinterest.com/pin/\(id)/")!)
                 throw Failure(message: "invalid/oversize Pinterest head was accepted: fixture \(id)")
@@ -36,7 +40,7 @@ enum PinterestDownloadChecks {
         catch is Failure { throw Failure(message: "cancelled metadata transfer completed") }
         catch {}
         guard !artifacts.hasLeases else { throw Failure(message: "cancelled metadata transfer leaked readiness lease") }
-        print("PASS: Pinterest streaming head discovery with large declared body, size/MIME/entity rejection, cancellation and lease release via isolated URLProtocol")
+        print("PASS: Pinterest early head and late pin metadata, wrong-pin/size/MIME/entity rejection, cancellation and lease release")
     }
 
     private final class Fixture: URLProtocol, @unchecked Sendable {
@@ -55,15 +59,37 @@ enum PinterestDownloadChecks {
             switch url.lastPathComponent {
             case "124": text = "<html><head>" + String(repeating: " ", count: PinterestImageResolver.metadataLimit + 1)
             case "125": text = "<!DOCTYPE x [<!ENTITY x SYSTEM 'file:///etc/passwd'>]><html><head><meta property='og:image' content='&x;'></head>"
+            case "129": text = "<html><head></head><body><img src='https://i.pinimg.com/736x/ab/cd/ef/abcdef.jpg'></body></html>"
+            case "130": text = "<html><head></head><body>" + Self.streamedMetadata(pin: "999") + "</body></html>"
             default: text = "<!doctype html><html><head><meta property='og:image' content='https://i.pinimg.com/736x/ab/cd/ef/abcdef.jpg'></head>"
             }
-            let mime = url.lastPathComponent == "126" ? "image/png" : "text/html"
-            let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": mime, "Content-Length": "2000000"])!
+            let id = url.lastPathComponent
+            let mime = id == "126" ? "image/png" : "text/html"
+            let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": mime])!
             client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-            client?.urlProtocol(self, didLoad: Data(text.utf8))
-            // A real page may be megabytes long; the downloader must finish from the
-            // head and cancel rather than waiting for this fixture's missing body/EOF.
+            if id == "128" {
+                // Reproduce the public response structure and split the head-closing tag
+                // across callbacks. Both the head and photo arrive beyond the old cap.
+                let head = "<!doctype html><html><head><script>/*" + String(repeating: "x", count: 690_000) + "*/</script></HE"
+                client?.urlProtocol(self, didLoad: Data(head.utf8))
+                let tail = "AD><body><div>" + String(repeating: " ", count: 640_000) + "</div>" + Self.streamedMetadata(pin: id) + "</body></html>"
+                client?.urlProtocol(self, didLoad: Data(tail.utf8))
+            } else {
+                client?.urlProtocol(self, didLoad: Data(text.utf8))
+            }
+            // The first valid head fixture never sends EOF, so it requires early exit.
+            if id != "123" { client?.urlProtocolDidFinishLoading(self) }
         }
+
+        private static func streamedMetadata(pin: String) -> String {
+            """
+            <img src="https://i.pinimg.com/736x/12/34/56/123456.jpg">
+            <link id="pin-image-preload" rel="preload" as="image" href="https://i.pinimg.com/736x/ab/cd/ef/abcdef.jpg">
+            <meta data-app="true" property="og:image" content="https://i.pinimg.com/736x/ab/cd/ef/abcdef.jpg">
+            <meta data-app="true" property="og:url" content="https://www.pinterest.com/pin/\(pin)/">
+            """
+        }
+
         override func stopLoading() { /* Fixture has no queued writes or body producer. */ }
     }
 }

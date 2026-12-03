@@ -3,6 +3,7 @@ import Combine
 import Foundation
 import OSLog
 import ShelfCore
+import UniformTypeIdentifiers
 
 @MainActor
 public final class ShelfStore: ObservableObject {
@@ -12,13 +13,30 @@ public final class ShelfStore: ObservableObject {
     @Published package private(set) var hasPendingImports = false
     @Published package private(set) var dropFeedbackID: UUID?
     @Published public private(set) var selectedEntryID: UUID?
-    @Published public var theme: ShelfTheme {
+    @Published public private(set) var theme: ShelfTheme
+    @Published package var appearancePreference: ShelfAppearancePreference {
         didSet {
-            defaults.set(theme.rawValue, forKey: Keys.theme)
-            onThemeChange?(theme)
+            guard oldValue != appearancePreference else { return }
+            defaults.set(appearancePreference.rawValue, forKey: Keys.theme)
+            refreshResolvedTheme()
+            onThemeChange?()
         }
     }
-    var onThemeChange: ((ShelfTheme) -> Void)?
+    private var systemTheme: ShelfTheme
+    var onThemeChange: (() -> Void)?
+
+    package func updateSystemTheme(_ theme: ShelfTheme) {
+        systemTheme = theme
+        if refreshResolvedTheme() { onThemeChange?() }
+    }
+
+    @discardableResult
+    private func refreshResolvedTheme() -> Bool {
+        let resolved = appearancePreference.resolve(systemTheme: systemTheme)
+        guard resolved != theme else { return false }
+        theme = resolved
+        return true
+    }
     @Published var settingsSection = SettingsSection.general
     @Published package var showFilePreviews: Bool {
         didSet {
@@ -106,12 +124,15 @@ public final class ShelfStore: ObservableObject {
         var duplicates = 0
         var localURLs: Set<URL> = []
         var result: [(ShelfEntry, ShelfFileAccess?, OwnedArtifact?)]?
+        var importNotice: BrowserImportNotice?
         let completion: (@MainActor @Sendable (AddResult) -> Void)?
     }
     private var reservations: [Reservation] = []
     private var browserQueue: [(UUID, BrowserDropPayload, URL?)] = []
     private var browserTask: Task<Void, Never>?
     private var browserActiveID: UUID?
+    // Charged until the task unwinds, including after Clear cancels it.
+    private var activeFallbackBytes = 0
     private var unresolvedPromises: [UUID: PromiseReceipt] = [:]
     private var promiseQuarantines: [UUID: URL] = [:]
     private var pendingPromiseCleanup = 0
@@ -156,17 +177,28 @@ public final class ShelfStore: ObservableObject {
     private var discardSessions: Set<UUID> = []
     private let thumbnailService = ThumbnailService()
     package private(set) var attemptedThumbnails: Set<UUID> = []
-    private var panelVisible = false
+    private var visibleImageRows: Set<UUID> = []
+    private var thumbnailSizes: [UUID: Int] = [:]
+    private var thumbnailCosts: [UUID: Int] = [:]
+    package var decodedThumbnailBytes: Int { thumbnailCosts.values.reduce(0, +) }
+    @Published private(set) var panelVisible = false
     @Published public private(set) var thumbnails: [UUID: NSImage] = [:]
     @Published public private(set) var statusMessage: String?
+    @Published package private(set) var browserImportActivity: BrowserImportActivity?
+    @Published package private(set) var browserImportNotice: BrowserImportNotice?
 
-    public init(defaults: UserDefaults = .standard) {
+    public convenience init(defaults: UserDefaults = .standard) {
+        self.init(defaults: defaults, systemTheme: ShelfTheme(effectiveAppearance: NSApp?.effectiveAppearance))
+    }
+
+    package init(defaults: UserDefaults, systemTheme: ShelfTheme) {
         self.defaults = defaults
+        self.systemTheme = systemTheme
         let savedTheme = defaults.string(forKey: Keys.theme)
-        let systemTheme: ShelfTheme = NSApp?.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua ? .dark : .light
-        let resolvedTheme = ShelfTheme(rawValue: savedTheme ?? "") ?? (savedTheme == "liquidGlass" ? .dark : systemTheme)
-        theme = resolvedTheme
-        if savedTheme != resolvedTheme.rawValue { defaults.set(resolvedTheme.rawValue, forKey: Keys.theme) }
+        let preference = ShelfAppearancePreference(savedValue: savedTheme)
+        appearancePreference = preference
+        theme = preference.resolve(systemTheme: systemTheme)
+        if savedTheme != preference.rawValue { defaults.set(preference.rawValue, forKey: Keys.theme) }
         shortcut = ShelfShortcut.restore(from: defaults.data(forKey: Keys.shortcut))
         showFilePreviews = defaults.object(forKey: Keys.showFilePreviews) as? Bool ?? true
         menuBarVisible = defaults.object(forKey: Keys.menuBar) as? Bool ?? true
@@ -180,6 +212,15 @@ public final class ShelfStore: ObservableObject {
     public var frontEntry: ShelfEntry? {
         if let selectedEntryID, let selected = entries.first(where: { $0.id == selectedEntryID }) { return selected }
         return entries.first
+    }
+
+    package var deckPreviewEntries: [ShelfEntry] {
+        guard let frontEntry, let frontIndex = entries.firstIndex(where: { $0.id == frontEntry.id }) else { return [] }
+        let ordered = Array(entries.dropFirst(frontIndex + 1)) + Array(entries.prefix(frontIndex))
+        return Array(ordered.lazy.filter { entry in
+            guard !entry.isDirectory, entry.kind != .webLink else { return false }
+            return entry.kind == .ownedImage || UTType(filenameExtension: entry.url.pathExtension)?.conforms(to: .image) == true
+        }.prefix(2))
     }
 
     public var isUndoAvailable: Bool { undoMessage != nil }
@@ -208,6 +249,7 @@ public final class ShelfStore: ObservableObject {
             completion?(commitDrop([], requestedCount: urls.count, duplicates: duplicates))
             return false
         }
+        browserImportNotice = nil
         let id = UUID()
         var reservation = Reservation(id: id, generation: dropGeneration, cost: access.count, requested: urls.count, completion: completion)
         reservation.duplicates = duplicates
@@ -244,13 +286,20 @@ public final class ShelfStore: ObservableObject {
 
     /// Reserve in drop order, then drain only consecutive terminal reservations.
     /// Clear releases reservations immediately; late workers have no authority to commit.
-    private func resolve(_ id: UUID, _ result: [(ShelfEntry, ShelfFileAccess?, OwnedArtifact?)]) {
+    private func resolve(_ id: UUID, _ result: [(ShelfEntry, ShelfFileAccess?, OwnedArtifact?)], notice: BrowserImportNotice? = nil) {
         guard let index = reservations.firstIndex(where: { $0.id == id }),
               reservations[index].generation == dropGeneration, reservations[index].result == nil else { return }
         reservations[index].result = result
+        reservations[index].importNotice = notice
         while let first = reservations.first, let result = first.result {
             reservations.removeFirst()
             let added = commitDrop(result, requestedCount: first.requested, duplicates: first.duplicates)
+            switch first.importNotice {
+            case .failed: browserImportNotice = first.importNotice
+            case .addedDroppedImage where added.added > 0:
+                if case .failed = browserImportNotice {} else { browserImportNotice = first.importNotice }
+            default: break
+            }
             first.completion?(added)
         }
         notifyReadiness()
@@ -292,12 +341,20 @@ public final class ShelfStore: ObservableObject {
                     payload = .imageData(data, source: source)
                 }
                 if case let .imageData(data, _) = payload, data.count > OwnedArtifactStore.imageLimit { rejected += 1; continue }
+                if case let .pinterest(url, fallback) = payload {
+                    let queuedBytes = browserQueue.reduce(0) { $0 + $1.1.retainedFallbackBytes }
+                    let available = Int(OwnedArtifactStore.imageLimit) - activeFallbackBytes - queuedBytes
+                    // The source pasteboard belongs to this drop callback. Hold only
+                    // bytes, and skip materialization entirely if the budget is full.
+                    payload = .pinterest(url, fallback: fallback?.captured(upTo: available))
+                }
                 reservations.append(Reservation(id: id, generation: dropGeneration, cost: 1, requested: 1, completion: nil))
                 browserQueue.append((id, payload, quarantine))
             case .local, .rejected: break
             }
             accepted = true
         }
+        if accepted { browserImportNotice = nil }
         startNextBrowserJob()
         if rejected > 0 { statusMessage = "\(rejected) item(s) rejected: Shelf capacity or browser import limit (4 images)." }
         notifyReadiness()
@@ -308,6 +365,7 @@ public final class ShelfStore: ObservableObject {
         guard browserActiveID == nil, browserTask == nil, !browserQueue.isEmpty else { return }
         let (id, payload, quarantine) = browserQueue.removeFirst()
         browserActiveID = id
+        activeFallbackBytes = payload.retainedFallbackBytes
         do {
             let artifacts = try artifactStore()
             if case let .promise(receiver) = payload, let quarantine {
@@ -339,32 +397,47 @@ public final class ShelfStore: ObservableObject {
                         // producer remains admitted, but cannot stall unrelated jobs.
                         if self.browserActiveID == id {
                             self.browserActiveID = nil
+                            self.browserImportActivity = nil
                             self.startNextBrowserJob()
                         }
                         self.notifyReadiness()
                     }
                 }
-                statusMessage = "Receiving image from your browser…"
+                browserImportActivity = .receivingPromise
             } else {
                 let source: URL?
-                switch payload { case let .directImage(url), let .pinterest(url): source = url; case let .imageData(_, url): source = url; default: source = nil }
-                if case .pinterest = payload { statusMessage = "Finding the best available Pinterest photo…" }
-                else if let source, PinterestImageResolver.isImage(source) { statusMessage = "Downloading the best available photo…" }
+                switch payload {
+                case let .directImage(url), let .pinterest(url, _): source = url
+                case let .imageData(_, url): source = url
+                default: source = nil
+                }
                 let service = browserService!
                 browserTask = Task { [weak self] in
-                    let result: Result<OwnedArtifact, any Error>
-                    do { result = .success(try await service.image(payload)) } catch { result = .failure(error) }
+                    let result: Result<BrowserImageImport, any Error>
+                    do {
+                        result = .success(try await service.image(payload) { activity in
+                            guard let self, self.browserActiveID == id, !Task.isCancelled else { return }
+                            self.browserImportActivity = activity
+                        })
+                    } catch { result = .failure(error) }
                     guard let self else { return }
-                    self.finishBrowser(id, result: result, source: source)
+                    let usedDroppedImage = (try? result.get())?.usedDroppedImage == true
+                    self.finishBrowser(id, result: result.map(\.artifact), source: source, usedDroppedImage: usedDroppedImage)
                     self.browserTask = nil
-                    if self.browserActiveID == id { self.browserActiveID = nil }
+                    if self.browserActiveID == id {
+                        self.browserActiveID = nil
+                        self.browserImportActivity = nil
+                        self.activeFallbackBytes = 0
+                    }
                     self.startNextBrowserJob()
                     self.notifyReadiness()
                 }
             }
         } catch {
-            resolve(id, [])
+            resolve(id, [], notice: .failed(.storage))
             browserActiveID = nil
+            browserImportActivity = nil
+            activeFallbackBytes = 0
             startNextBrowserJob()
         }
         notifyReadiness()
@@ -380,7 +453,10 @@ public final class ShelfStore: ObservableObject {
                 guard let self else { return }
                 self.unresolvedPromises.removeValue(forKey: id)
                 let quarantine = self.promiseQuarantines.removeValue(forKey: id)
-                if self.browserActiveID == id { self.browserActiveID = nil }
+                if self.browserActiveID == id {
+                    self.browserActiveID = nil
+                    self.browserImportActivity = nil
+                }
                 if let quarantine,
                    !self.promiseQuarantines.values.contains(quarantine),
                    !self.browserQueue.contains(where: { $0.2 == quarantine }) {
@@ -398,21 +474,16 @@ public final class ShelfStore: ObservableObject {
         }
     }
 
-    private func finishBrowser(_ id: UUID, result: Result<OwnedArtifact, any Error>, source: URL?) {
+    private func finishBrowser(_ id: UUID, result: Result<OwnedArtifact, any Error>, source: URL?, usedDroppedImage: Bool = false) {
         switch result {
         case let .success(artifact):
             let name = source?.lastPathComponent.isEmpty == false ? source!.lastPathComponent : "Browser image.\(artifact.url.pathExtension)"
             let entry = ShelfEntry(url: artifact.url, identityKey: "image:\(artifact.digest)", displayName: name,
                                    byteCount: artifact.byteCount, kind: .ownedImage, sourceURL: source)
-            resolve(id, [(entry, nil, artifact)])
-        case .failure:
-            let live = reservations.contains { $0.id == id }
-            resolve(id, [])
-            if live {
-                statusMessage = source.map(PinterestImageResolver.isPin) == true
-                    ? "Couldn't download this Pinterest photo. It may be private, unavailable, or exceed image limits."
-                    : "Image import failed or exceeded the image/storage limits."
-            }
+            resolve(id, [(entry, nil, artifact)], notice: usedDroppedImage ? .addedDroppedImage : nil)
+        case let .failure(error):
+            let notice: BrowserImportNotice? = error is CancellationError ? nil : .failed(BrowserImportIssue.classify(error))
+            resolve(id, [], notice: notice)
         }
     }
 
@@ -467,8 +538,11 @@ public final class ShelfStore: ObservableObject {
         browserTask?.cancel()
         if let active = browserActiveID, unresolvedPromises[active] != nil { browserActiveID = nil }
         for reservation in cancelled { reservation.completion?(AddResult(rejected: reservation.requested)) }
+        browserImportActivity = nil
+        browserImportNotice = nil
         statusMessage = nil
         autoHidePending = false
+        visibleImageRows.removeAll()
         refresh(allowAutoHide: false)
     }
 
@@ -590,6 +664,7 @@ public final class ShelfStore: ObservableObject {
 
     public func hideDidOccur() {
         panelVisible = false
+        visibleImageRows.removeAll()
         autoHidePending = false
         setDropTargeted(false)
         clearPreviews()
@@ -598,7 +673,15 @@ public final class ShelfStore: ObservableObject {
     private func clearPreviews() {
         thumbnailService.cancelAll()
         attemptedThumbnails.removeAll(keepingCapacity: false)
+        thumbnailSizes.removeAll(keepingCapacity: false)
+        thumbnailCosts.removeAll(keepingCapacity: false)
         thumbnails.removeAll(keepingCapacity: false)
+    }
+
+    package func setVisibleImageRows(_ ids: Set<UUID>) {
+        guard panelVisible, visibleImageRows != ids else { return }
+        visibleImageRows = ids
+        requestVisibleThumbnails()
     }
 
     public func revealInFinder(_ entry: ShelfEntry) {
@@ -621,15 +704,35 @@ public final class ShelfStore: ObservableObject {
 
     private func requestVisibleThumbnails() {
         guard panelVisible, showFilePreviews else { return }
-        let visible = frontEntry.map { [$0] } ?? []
-        let visibleIDs = Set(visible.map(\.id))
-        let removed = Set(thumbnails.keys).subtracting(visibleIDs)
-        if !removed.isEmpty { thumbnails = thumbnails.filter { visibleIDs.contains($0.key) } }
-        attemptedThumbnails.formIntersection(visibleIDs)
-        thumbnailService.update(entries: visible.filter { !attemptedThumbnails.contains($0.id) }, access: fileAccess, artifacts: ownedEntries) { [weak self] id, image in
-            guard let self else { return }
+        let front = frontEntry.flatMap { entry in
+            entry.kind == .webLink || entry.isDirectory ? nil : entry
+        }
+        let frontID = front?.id
+        let rearEntries = deckPreviewEntries
+        let visible = visibleImageRows
+        let rows = entries.lazy.filter {
+            $0.kind == .ownedImage && $0.id != frontID && visible.contains($0.id)
+        }.prefix(10)
+        var sizes = Dictionary(uniqueKeysWithValues: rearEntries.map { ($0.id, 96) })
+        for entry in rows { sizes[entry.id] = 128 }
+        if let front { sizes[front.id] = 288 }
+        let targets = entries.filter { sizes[$0.id] != nil }
+        guard sizes != thumbnailSizes else { return }
+        let retained = Set(sizes.keys.filter { thumbnailSizes[$0] == sizes[$0] })
+        thumbnailSizes = sizes
+        attemptedThumbnails.formIntersection(retained)
+        thumbnailCosts = thumbnailCosts.filter { retained.contains($0.key) }
+        if thumbnails.keys.contains(where: { !retained.contains($0) }) {
+            thumbnails = thumbnails.filter { retained.contains($0.key) }
+        }
+        thumbnailService.update(entries: targets.filter { !attemptedThumbnails.contains($0.id) }, maxPixelsByID: sizes,
+                                access: fileAccess, artifacts: ownedEntries) { [weak self] id, size, image, cost in
+            guard let self, self.thumbnailSizes[id] == size else { return }
             self.attemptedThumbnails.insert(id)
-            if let image { self.thumbnails[id] = image }
+            if let image, cost <= 4 * 1024 * 1024 - self.decodedThumbnailBytes {
+                self.thumbnailCosts[id] = cost
+                self.thumbnails[id] = image
+            }
         }
     }
 }
