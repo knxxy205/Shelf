@@ -31,14 +31,27 @@ package enum BrowserDropPayload {
     case imageData(Data, source: URL?)
     case pasteboardImage(NSPasteboardItem, NSPasteboard.PasteboardType, source: URL?)
     case rejected
-    case directImage(URL)
+    case directImage(URL, alternate: URL? = nil, fallback: BrowserRasterFallback? = nil)
     // A public pin page or a recognized Pinterest photo URL.
     case pinterest(URL, fallback: BrowserRasterFallback? = nil)
     case promise(NSFilePromiseReceiver)
 
     var retainedFallbackBytes: Int {
-        guard case let .pinterest(_, fallback) = self else { return 0 }
-        return fallback?.bytes?.count ?? 0
+        switch self {
+        case let .pinterest(_, fallback), let .directImage(_, _, fallback): fallback?.bytes?.count ?? 0
+        default: 0
+        }
+    }
+
+    @MainActor
+    mutating func captureFallback(upTo limit: Int) {
+        switch self {
+        case let .pinterest(url, fallback):
+            self = .pinterest(url, fallback: fallback?.captured(upTo: limit))
+        case let .directImage(url, alternate, fallback):
+            self = .directImage(url, alternate: alternate, fallback: fallback?.captured(upTo: limit))
+        default: break
+        }
     }
 
     package static func isDirectImage(_ url: URL) -> Bool {
@@ -76,7 +89,13 @@ package enum BrowserDropPayload {
     /// A linked photo can carry its gallery URL in public.url and its actual pixels' URL
     /// in public.html. Parse only the fragment delivered with this drop. XMLDocument does
     /// not render it; no page lookup, script, subresource load or browsing session is needed.
-    private static func imageInFragment(_ item: NSPasteboardItem, page: URL?) -> URL? {
+    private struct FragmentPhoto {
+        let best: URL?
+        let source: URL?
+        let linkedFile: URL?
+    }
+
+    private static func imageInFragment(_ item: NSPasteboardItem, page: URL?) -> FragmentPhoto? {
         guard item.types.contains(.html), let data = item.data(forType: .html), data.count <= 128 * 1024,
               let text = String(data: data, encoding: .utf8), text.range(of: "<img", options: .caseInsensitive) != nil,
               text.range(of: "<!DOCTYPE", options: .caseInsensitive) == nil,
@@ -84,11 +103,15 @@ package enum BrowserDropPayload {
               let document = try? XMLDocument(data: data, options: [.documentTidyHTML, .nodeLoadExternalEntitiesNever]),
               let images = try? document.nodes(forXPath: "//img"), images.count == 1,
               let image = images.first as? XMLElement else { return nil }
-        return PinterestImageResolver.bestSource(
-            src: image.attribute(forName: "src")?.stringValue,
-            srcset: image.attribute(forName: "srcset")?.stringValue,
-            page: page
-        ).flatMap(ShelfLedger.validWebURL)
+        func resolve(_ value: String?, srcset: String? = nil) -> URL? {
+            PinterestImageResolver.bestSource(src: value, srcset: srcset, page: page).flatMap(ShelfLedger.validWebURL)
+        }
+        let src = image.attribute(forName: "src")?.stringValue
+        let best = resolve(src, srcset: image.attribute(forName: "srcset")?.stringValue)
+        // Only a direct image link wrapping this exact photo can represent its full-size file.
+        let anchor = (try? image.nodes(forXPath: "ancestor::a[1]"))?.first as? XMLElement
+        let file = resolve(anchor?.attribute(forName: "href")?.stringValue)
+        return FragmentPhoto(best: best, source: resolve(src), linkedFile: file.flatMap { isDirectImage($0) ? $0 : nil })
     }
 
     @MainActor
@@ -106,18 +129,23 @@ package enum BrowserDropPayload {
                 receiver = receivers?.popFirst()
             }
             if !hasPromise, let raw = item.string(forType: .fileURL), let url = URL(string: raw), url.isFileURL { return .local(url) }
-            // Pinterest photos prefer a retrievable original over browser thumbnail bytes.
-            // Ordinary links and other sites keep their existing representation selection.
-            let imageURL = imageInFragment(item, page: web)
+            let photo = imageInFragment(item, page: web)
+            let imageURL = photo?.best
             let rasterType = rasterTypes.first(where: { item.types.contains($0) })
             let fallback = rasterType.map { BrowserRasterFallback.pasteboard(item, $0) }
             if let imageURL, PinterestImageResolver.isImage(imageURL) { return .pinterest(imageURL, fallback: fallback) }
             if let web, PinterestImageResolver.isImage(web) || PinterestImageResolver.isPin(web) {
                 return .pinterest(web, fallback: fallback)
             }
+            // A gallery link is not a photo. A direct file wrapping this img can be
+            // different from the largest responsive candidate. Compare those two at most.
+            let direct = web.flatMap { isDirectImage($0) ? $0 : nil }
+            let linked = photo?.linkedFile ?? direct
+            if let primary = imageURL ?? linked {
+                let other = linked == primary || linked == photo?.source ? nil : linked
+                return .directImage(primary, alternate: other, fallback: fallback)
+            }
             if let rasterType { return .pasteboardImage(item, rasterType, source: web) }
-            if let imageURL { return .directImage(imageURL) }
-            if let web, isDirectImage(web) { return .directImage(web) }
             if let receiver { return .promise(receiver) }
             if let web { return .link(web) }
             return .rejected
@@ -232,6 +260,7 @@ package enum BrowserImportNotice: Equatable {
 struct BrowserImageImport {
     let artifact: OwnedArtifact
     let usedDroppedImage: Bool
+    var selectedSource: URL? = nil
 }
 
 /// A disk-backed ephemeral transfer with bounded redirects and cancellable producer.
@@ -354,7 +383,7 @@ private final class BrowserImageDownload: NSObject, URLSessionDownloadDelegate, 
 @MainActor
 final class BrowserImportService {
     private let artifacts: OwnedArtifactStore
-    private let queue = DispatchQueue(label: "app.shelf.mac.browser-import", qos: .utility)
+    private let queue = DispatchQueue(label: "app.shelf.mac.browser-import", qos: .utility, autoreleaseFrequency: .workItem)
     private let configuration: URLSessionConfiguration?
     init(artifacts: OwnedArtifactStore, configuration: URLSessionConfiguration? = nil) { self.artifacts = artifacts; self.configuration = configuration }
 
@@ -365,10 +394,16 @@ final class BrowserImportService {
         case let .imageData(data, _):
             onActivity(.validating)
             return BrowserImageImport(artifact: try await localImage(data), usedDroppedImage: false)
-        case let .directImage(url):
-            onActivity(.downloading)
-            return BrowserImageImport(artifact: try await remoteImage(url, deadline: start + 60, pinterestOnly: false), usedDroppedImage: false)
-        case let .pinterest(url, fallback):
+        case let .directImage(url, _, fallback), let .pinterest(url, fallback):
+            let alternate: URL?
+            let pinterestOnly: Bool
+            if case let .directImage(_, other, _) = payload {
+                alternate = other
+                pinterestOnly = false
+            } else {
+                alternate = nil
+                pinterestOnly = true
+            }
             let bytes = fallback?.bytes
             // Give a captured image time to validate if the remote work times out.
             let deadline = start + (bytes == nil ? 60 : 55)
@@ -380,8 +415,17 @@ final class BrowserImportService {
                     try Task.checkCancellation()
                 } else { imageURL = url }
                 onActivity(.downloading)
-                let artifact = try await remoteImage(imageURL, deadline: deadline, pinterestOnly: true)
-                return BrowserImageImport(artifact: artifact, usedDroppedImage: false)
+                let best = try await remoteImage(imageURL, alternate: alternate, deadline: deadline, pinterestOnly: pinterestOnly)
+                if let bytes {
+                    let larger: OwnedArtifact? = await withCheckedContinuation { continuation in
+                        queue.async { [artifacts] in
+                            continuation.resume(returning: artifacts.largerRaster(bytes, than: best.artifact))
+                        }
+                    }
+                    try Task.checkCancellation()
+                    if let larger { return BrowserImageImport(artifact: larger, usedDroppedImage: true) }
+                }
+                return best
             } catch {
                 try Task.checkCancellation()
                 guard let bytes else { throw error }
@@ -412,24 +456,30 @@ final class BrowserImportService {
         return artifact
     }
 
-    private func remoteImage(_ url: URL, deadline: TimeInterval, pinterestOnly: Bool) async throws -> OwnedArtifact {
+    private func remoteImage(_ url: URL, alternate: URL?, deadline: TimeInterval, pinterestOnly: Bool) async throws -> BrowserImageImport {
         var lastIssue: BrowserImportIssue = .invalidImage
-        // At most two sequential transfers: original first, then the supplied variant.
-        let candidates = pinterestOnly ? PinterestImageResolver.candidates(for: url) : [url]
+        var best: BrowserImageImport?
+        // A known Pinterest original ends the search. Other declared variants may
+        // disagree with their labels, so compare actual pixel counts under one deadline.
+        let candidates = pinterestOnly ? PinterestImageResolver.candidates(for: url) : [url, alternate].compactMap { $0 }
         for candidate in candidates {
             try Task.checkCancellation()
             let remaining = deadline - ProcessInfo.processInfo.systemUptime
-            guard remaining > 0 else { throw BrowserImportIssue.network }
+            guard remaining > 0 else { lastIssue = .network; break }
             do {
                 let image = try await BrowserImageDownload(artifacts: artifacts, configuration: configuration,
                                                            timeout: remaining, pinterestOnly: pinterestOnly).run(candidate)
                 try Task.checkCancellation()
-                return image
+                if (image.imageSize?.pixels ?? 0) > (best?.artifact.imageSize?.pixels ?? 0) {
+                    best = BrowserImageImport(artifact: image, usedDroppedImage: false, selectedSource: pinterestOnly ? nil : candidate)
+                }
+                if pinterestOnly { break }
             } catch {
                 try Task.checkCancellation()
                 lastIssue = BrowserImportIssue.classify(error)
             }
         }
-        throw lastIssue
+        guard let best else { throw lastIssue }
+        return best
     }
 }

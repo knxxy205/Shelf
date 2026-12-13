@@ -28,7 +28,6 @@ enum BrowserChecks {
     }
     static func run() async throws {
         let png = try makePNG(width: 768, height: 512)
-        _ = NSApplication.shared
         let fm = FileManager.default
         let directory = fm.temporaryDirectory.appendingPathComponent("shelf-browser-checks-\(UUID())", isDirectory: true)
         try fm.createDirectory(at: directory, withIntermediateDirectories: false)
@@ -79,7 +78,7 @@ enum BrowserChecks {
         photo.setString("<a href='https://example.com/gallery'><img src='https://fixture.invalid/image.png?w=100&amp;h=100'></a>", forType: .html)
         htmlBoard.writeObjects([photo])
         let linkedPhoto = BrowserDropPayload.read(htmlBoard)
-        guard linkedPhoto.count == 1, case let .directImage(photoURL) = linkedPhoto[0] else { throw Failure(message: "linked browser photo must choose img source instead of page URL") }
+        guard linkedPhoto.count == 1, case let .directImage(photoURL, _, _) = linkedPhoto[0] else { throw Failure(message: "linked browser photo must choose img source instead of page URL") }
         try check(photoURL.absoluteString == "https://fixture.invalid/image.png?w=100&h=100", "HTML entities decoded without changing image URL")
         try check(store.stageBrowserDrop(linkedPhoto), "HTML photo admitted to bounded downloader")
         try await eventually { store.entries.count == 1 && !store.hasPendingImports }
@@ -103,6 +102,9 @@ enum BrowserChecks {
         try await eventually { store.statusMessage == "Already on Shelf." }
         try check(store.entries.count == 2, "streaming image digest deduplicates separate temporary files")
         let link = store.entries[1]
+        let linkMenu = store.itemMenu(for: link)
+        try check(linkMenu.item(withTitle: "Open Link") != nil && linkMenu.item(withTitle: "Copy Image") == nil &&
+                  linkMenu.item(withTitle: "Save Image As…") == nil, "link actions exclude image commands")
         let outbound = store.beginOutbound(entryIDs: store.entries.map(\.id))!
         try check(!store.canInstallUpdate, "outbound transition participates in readiness")
         store.finishOutbound(sessionID: outbound.sessionID, operation: .move)
@@ -134,6 +136,18 @@ enum BrowserChecks {
         let fixture = artifact!.url
         var duplicateArtifact: OwnedArtifact? = try disk.importData(png)
         try check(artifact!.digest == duplicateArtifact!.digest, "stable digest from disk stream")
+        do {
+            let photoBoard = NSPasteboard.withUniqueName()
+            defer { photoBoard.releaseGlobally() }
+            let image = try disk.importData(png)
+            let imageWriter = OwnedImagePasteboardWriter(artifact: image)
+            try check(photoBoard.writeObjects([imageWriter]), "publish an image drag")
+            let items = photoBoard.pasteboardItems ?? []
+            try check(items.count == 1 && items[0].types.contains(.fileURL), "one readable file per image")
+            let urls = photoBoard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL]
+            try check(urls == [image.url], "standard file reader receives the staged image URL")
+            try check(try Data(contentsOf: image.url) == png, "exported image keeps original bytes")
+        }
         var writer: LinkPasteboardWriter? = LinkPasteboardWriter(url: remote, artifact: try disk.webLocation(remote))
         let export = writer!.artifact.url
         let info = try PropertyListSerialization.propertyList(from: Data(contentsOf: export), format: nil) as! [String: String]
@@ -206,6 +220,7 @@ enum BrowserChecks {
         try await checkVisiblePreviews(store: store, png: png)
         try await checkCapacity(store: store, directory: directory)
         try await checkDownloads(store: store)
+        try await checkPhotoResolution(store: store, preview: png, directory: directory)
         try await checkPinterestDropFallback(store: store, remotePNG: png)
         try await checkPromises(store: store, png: png)
         try await checkPause(store: store, defaults: defaults)
@@ -271,13 +286,14 @@ enum BrowserChecks {
         let portraitSize = store.thumbnails[portrait.id]?.size ?? .zero
         try check(store.deckPreviewEntries.map(\.id) == [portrait.id, offscreen.id], "next two image cards supply the visible deck backs")
         try check(frontSize.width == 288 && frontSize.width > frontSize.height, "front uses its full landscape preview")
-        try check(portraitSize.height == 128 && portraitSize.height > portraitSize.width, "visible row uses its own portrait preview")
+        try check(portraitSize.height == 96 && portraitSize.height > portraitSize.width, "visible row shares the rear card's portrait preview")
         try check(store.thumbnails[offscreen.id]?.size == CGSize(width: 96, height: 96), "second rear card uses a small bounded preview")
         try check(store.attemptedThumbnails == [front.id, portrait.id, offscreen.id], "third offscreen image and web link are not decoded")
         try check(store.decodedThumbnailBytes > 0 && store.decodedThumbnailBytes <= 4 * 1024 * 1024, "decoded preview cache is bounded")
 
         store.setVisibleImageRows([far.id])
-        try await eventually { store.thumbnails[far.id]?.size == CGSize(width: 128, height: 80) }
+        try await eventually { store.thumbnails[far.id]?.size == CGSize(width: 64, height: 40) }
+        try check(store.decodedThumbnailBytes < 400 * 1024, "one front, two backs and a visible row fit the smaller preview budget")
         try check(store.thumbnails[portrait.id]?.size.height == 96, "scrolled image remains only as a small deck-back preview")
         store.select(far.id)
         try await eventually { store.thumbnails[far.id]?.size == CGSize(width: 288, height: 180) }
@@ -314,9 +330,10 @@ enum BrowserChecks {
         nonisolated(unsafe) private static var paths: [String] = []
         private let lock = NSLock()
         private var cancelled = false
-        static func configure(_ data: Data) {
+        nonisolated(unsafe) private static var previewPNG: Data?
+        static func configure(_ data: Data, preview: Data? = nil) {
             stateLock.lock(); defer { stateLock.unlock() }
-            png = data; stopped = 0; paths = []
+            png = data; previewPNG = preview; stopped = 0; paths = []
         }
         static var cancellationCount: Int { stateLock.lock(); defer { stateLock.unlock() }; return stopped }
         static var requestedPaths: [String] { stateLock.lock(); defer { stateLock.unlock() }; return paths }
@@ -343,7 +360,9 @@ enum BrowserChecks {
                     client?.urlProtocol(self, wasRedirectedTo: URLRequest(url: target), redirectResponse: response)
                     return
                 }
-                Self.stateLock.lock(); let remotePNG = Self.png; Self.stateLock.unlock()
+                Self.stateLock.lock()
+                let remotePNG = url.path == "/preview.png" ? (Self.previewPNG ?? Self.png) : Self.png
+                Self.stateLock.unlock()
                 let bytes: Data
                 let mime: String
                 let status: Int
@@ -406,6 +425,56 @@ enum BrowserChecks {
             lock.lock(); count += 1; lock.unlock()
             item.setData(bytes, forType: type)
         }
+    }
+
+    private static func checkPhotoResolution(store: ShelfStore, preview: Data, directory: URL) async throws {
+        let original = try makePNG(width: 3840, height: 2160)
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally(); FixtureProtocol.configure(preview) }
+        func drop(_ path: String, html: String? = nil, bytes: Data) throws {
+            let item = NSPasteboardItem()
+            item.setString("https://fixture.invalid/\(path)", forType: .URL)
+            if let html { item.setString(html, forType: .html) }
+            item.setData(bytes, forType: .png)
+            try check(board.writeObjects([item]), "photo representations written")
+            try check(store.stageBrowserDrop(BrowserDropPayload.read(board)), "photo representations admitted")
+            board.clearContents()
+        }
+        func verify(_ data: Data, width: Int, height: Int, source: String) async throws {
+            try await eventually { !store.hasPendingImports }
+            guard store.entries.count == 1, let entry = store.entries.first else { throw Failure(message: "expected one photo") }
+            try check(entry.imageSize?.width == width && entry.imageSize?.height == height && entry.sourceURL?.path == source,
+                      "resolution and attribution must describe the selected file")
+            try check(try Data(contentsOf: entry.url) == data, "chosen file is byte-identical")
+            let saved = directory.appendingPathComponent("\(UUID()).png")
+            try await store.saveOwnedImage(entry.id) { _, _ in saved }
+            try check(try Data(contentsOf: saved) == data, "Save Image As preserves the chosen representation")
+            store.clearAll()
+            try await eventually { store.canInstallUpdate }
+        }
+
+        FixtureProtocol.configure(original, preview: preview)
+        try drop("preview.png", html: "<img src='/preview.png' srcset='/preview.png 768w, /full.png 3840w'>", bytes: preview)
+        try await verify(original, width: 3840, height: 2160, source: "/full.png")
+        try check(FixtureProtocol.requestedPaths == ["/full.png"], "largest srcset choice outranks preview without a redundant download")
+        try drop("gallery", html: "<a href='/download.png'><img src='/wrong.png'></a>", bytes: preview)
+        try await verify(original, width: 3840, height: 2160, source: "/download.png")
+        try drop("gallery", html: "<a href='/original.png'><img src='/preview.png'></a>", bytes: preview)
+        try await verify(original, width: 3840, height: 2160, source: "/original.png")
+        try drop("preview.png", html: "<img src='/full.png'>", bytes: preview)
+        try await verify(original, width: 3840, height: 2160, source: "/full.png")
+        try check(!FixtureProtocol.requestedPaths.contains("/gallery"), "never fetch companion page")
+        FixtureProtocol.configure(preview)
+        try drop("small.png", bytes: original)
+        try await verify(original, width: 3840, height: 2160, source: "/small.png")
+        try drop("wrong.png", bytes: preview)
+        try await verify(preview, width: 768, height: 512, source: "/wrong.png")
+        try drop("slow.png", bytes: original)
+        try await eventually { FixtureProtocol.requestedPaths.last == "/slow.png" }
+        store.clearAll()
+        try await eventually { store.canInstallUpdate }
+        try check(store.entries.isEmpty && store.browserImportNotice == nil, "cancel suppresses retained full-size data")
+        print("PASS: responsive 4K, linked file, larger embedded image, MIME fallback, byte-exact save and cancellation")
     }
 
     private static func checkPinterestDropFallback(store: ShelfStore, remotePNG: Data) async throws {
@@ -663,14 +732,17 @@ enum BrowserChecks {
         let delegate = AppDelegate(store: store)
         delegate.applicationDidFinishLaunching(Notification(name: NSApplication.didFinishLaunchingNotification))
         defer { delegate.applicationWillTerminate(Notification(name: NSApplication.willTerminateNotification)) }
-        guard let item = delegate.menuForValidation?.items.first(where: { $0.title == "Enable Shelf" }), let action = item.action else { throw Failure(message: "Enable Shelf native menu action missing") }
+        guard let menu = delegate.menuForValidation, let item = menu.item(withTitle: "Enable Shelf"), let action = item.action else { throw Failure(message: "Enable Shelf native menu action missing") }
+        delegate.menuNeedsUpdate(menu)
         guard let header = item.view, let toggle = header.subviews.compactMap({ $0 as? NSSwitch }).first,
               let label = header.subviews.compactMap({ $0 as? NSTextField }).first else {
             throw Failure(message: "native switch and label missing from status menu")
         }
+        delegate.menuNeedsUpdate(menu)
+        try check(item.view === header, "reopening the status menu reuses the same controls")
         let initialSize = header.frame.size
         try check(initialSize.width > 0 && initialSize.height < 50 && header.subviews.count == 2, "menu header uses a compact one-line layout")
-        try check(toggle.state == .on && label.stringValue == "Shelf is on", "menu switch starts on")
+        try check(delegate.menuForValidation?.showsStateColumn == false && item.state == .off && toggle.state == .on && label.stringValue == "Shelf is on", "menu switch starts on")
         NSApp.sendAction(toggle.action!, to: toggle.target, from: toggle)
         header.layoutSubtreeIfNeeded()
         try check(toggle.state == .off && label.stringValue == "Shelf is paused", "switch displays paused state")

@@ -109,13 +109,10 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         item.button?.image = NSImage(systemSymbolName: "tray.2.fill", accessibilityDescription: "Shelf")
         item.button?.toolTip = "Shelf"
         let menu = NSMenu()
+        menu.showsStateColumn = false // The header switch presents the only state.
         menu.delegate = self
         menu.autoenablesItems = false
         let enableItem = NSMenuItem(title: "Enable Shelf", action: #selector(toggleEnabled), keyEquivalent: "")
-        let controls = ShelfStatusControls(target: self, action: #selector(toggleEnabled))
-        enableItem.view = controls
-        controls.update(paused: isPaused)
-        enableItem.state = .on
         enableItem.toolTip = "Turn automatic opening on or off. You can always use Open Shelf."
         menu.addItem(enableItem)
         enableMenuItem = enableItem
@@ -134,8 +131,11 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
     }
 
     public func menuNeedsUpdate(_ menu: NSMenu) {
+        // Defer font measurement and switch layout until AppKit first opens the menu.
+        if let item = enableMenuItem, item.view == nil {
+            item.view = ShelfStatusControls(target: self, action: #selector(toggleEnabled))
+        }
         updateUpdateMenu()
-        enableMenuItem?.state = isPaused ? .off : .on
         (enableMenuItem?.view as? ShelfStatusControls)?.update(paused: isPaused)
     }
 
@@ -163,7 +163,6 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
             updateHotKey()
             updateShakeMonitor()
         }
-        enableMenuItem?.state = isPaused ? .off : .on
         (enableMenuItem?.view as? ShelfStatusControls)?.update(paused: isPaused)
         updateMenuBarVisibility()
     }

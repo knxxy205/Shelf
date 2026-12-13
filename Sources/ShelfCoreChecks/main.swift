@@ -13,7 +13,31 @@ enum ShelfCoreChecks {
         checkShakeClassification()
         checkShakeDragGate()
         checkNativeShakeEventOrdering()
-        print("ShelfCoreChecks: 9 checks passed")
+        checkKeptCards()
+        print("ShelfCoreChecks: 10 checks passed")
+    }
+
+    static func checkKeptCards() {
+        var ledger = ShelfLedger()
+        let photo = entry("image.jpg"), note = entry("note.txt"), later = entry("later")
+        _ = ledger.add([note, photo])
+        ledger.select(photo.id)
+        ledger.toggleKeep(photo.id)
+        let drag = ledger.beginOutbound(entryIDs: [note.id, photo.id])!
+        expect(drag.copyOnly, "a kept local file prevents moving the stack")
+        ledger.toggleKeep(photo.id)
+        _ = ledger.add([later])
+        let removed = ledger.finishOutbound(sessionID: drag.sessionID, acceptedMove: false, acceptedCopy: true)
+        expect(removed == [note] && ledger.frontEntry?.id == photo.id && ledger.frontEntry?.isKept == true, "only delivered unpinned cards leave")
+        let undo = ledger.remove(photo.id)!
+        expect(ledger.undo(transactionID: undo.transactionID) && ledger.entries.first?.isKept == true, "Undo restores kept state")
+        ledger.toggleKeep(photo.id)
+        let single = ledger.beginOutbound(entryIDs: [photo.id])!
+        expect(!single.copyOnly && ledger.finishOutbound(sessionID: single.sessionID, acceptedMove: true) == [photo], "unpin restores normal file transfer")
+        ledger.toggleKeep(later.id)
+        ledger.clear()
+        _ = ledger.add([later])
+        expect(ledger.entries == [later], "Clear forgets keep state")
     }
 
     static func checkAddAndDeduplicate() {

@@ -146,7 +146,6 @@ public final class ShelfStore: ObservableObject {
     private var browserService: BrowserImportService?
     private var ownedEntries: [UUID: OwnedArtifact] = [:]
     private var outboundArtifacts: [UUID: [UUID: OwnedArtifact]] = [:]
-    private var outboundCopy: Set<UUID> = []
     package var acceptsNewWork = true { didSet { notifyReadiness() } }
     package var onUpdateReadinessChange: (() -> Void)?
     private func notifyReadiness() {
@@ -157,10 +156,38 @@ public final class ShelfStore: ObservableObject {
     package var canInstallUpdate: Bool {
         ledger.entries.isEmpty && ledger.undoSnapshot == nil && reservations.isEmpty && pendingFileCount == 0
         && browserActiveID == nil && browserTask == nil && browserQueue.isEmpty && unresolvedPromises.isEmpty && pendingPromiseCleanup == 0
-        && ledger.activeOutbound.isEmpty && outboundAccess.isEmpty && outboundArtifacts.isEmpty && !isDropTargeted && !thumbnailService.hasWork && artifacts?.hasLeases != true
+        && copyingImageID == nil && ledger.activeOutbound.isEmpty && outboundAccess.isEmpty && outboundArtifacts.isEmpty && !isDropTargeted && !thumbnailService.hasWork && artifacts?.hasLeases != true
     }
     private var reservedCount: Int { reservations.reduce(0) { $0 + $1.cost } }
-    package var copiesAll: Bool { entries.contains { $0.kind != .local } }
+    package var copiesAll: Bool { entries.contains(where: \.requiresCopy) }
+    @Published package private(set) var copyingImageID: UUID?
+
+    package func toggleKeep(_ id: UUID) {
+        ledger.toggleKeep(id)
+        refresh()
+    }
+
+    @discardableResult
+    package func copyImage(_ id: UUID, to board: NSPasteboard = .general) async throws -> Bool {
+        guard acceptsNewWork, copyingImageID == nil,
+              let entry = entries.first(where: { $0.id == id }), entry.isPhoto else { return false }
+        let access = fileAccess[id], artifact = ownedEntries[id]
+        guard let url = artifact?.url ?? access?.url else { throw CocoaError(.fileReadNoPermission) }
+        copyingImageID = id
+        notifyReadiness()
+        defer { copyingImageID = nil; notifyReadiness() }
+        let initialChange = board.changeCount
+        let data = try await Task.detached(priority: .utility) { [access, artifact] in
+            defer { withExtendedLifetime((access, artifact)) {} }
+            return try autoreleasepool { try ShelfMedia.clipboardPNG(url) }
+        }.value
+        guard !Task.isCancelled, entries.contains(where: { $0.id == id }), board.changeCount == initialChange else { return false }
+        let item = NSPasteboardItem()
+        guard item.setData(data, forType: .png) else { throw CocoaError(.fileWriteUnknown) }
+        board.clearContents()
+        guard board.writeObjects([item]) else { throw CocoaError(.fileWriteUnknown) }
+        return true
+    }
     private func artifactStore() throws -> OwnedArtifactStore {
         if let artifacts { return artifacts }
         let store = try OwnedArtifactStore(base: artifactBaseForValidation, cleanOrphans: cleanOrphansForValidation)
@@ -219,7 +246,7 @@ public final class ShelfStore: ObservableObject {
         let ordered = Array(entries.dropFirst(frontIndex + 1)) + Array(entries.prefix(frontIndex))
         return Array(ordered.lazy.filter { entry in
             guard !entry.isDirectory, entry.kind != .webLink else { return false }
-            return entry.kind == .ownedImage || UTType(filenameExtension: entry.url.pathExtension)?.conforms(to: .image) == true
+            return entry.isPhoto || entry.isPDF
         }.prefix(2))
     }
 
@@ -341,13 +368,9 @@ public final class ShelfStore: ObservableObject {
                     payload = .imageData(data, source: source)
                 }
                 if case let .imageData(data, _) = payload, data.count > OwnedArtifactStore.imageLimit { rejected += 1; continue }
-                if case let .pinterest(url, fallback) = payload {
-                    let queuedBytes = browserQueue.reduce(0) { $0 + $1.1.retainedFallbackBytes }
-                    let available = Int(OwnedArtifactStore.imageLimit) - activeFallbackBytes - queuedBytes
-                    // The source pasteboard belongs to this drop callback. Hold only
-                    // bytes, and skip materialization entirely if the budget is full.
-                    payload = .pinterest(url, fallback: fallback?.captured(upTo: available))
-                }
+                // Read the same item's raster only after admission, while the drop is live.
+                let queuedBytes = browserQueue.reduce(0) { $0 + $1.1.retainedFallbackBytes }
+                payload.captureFallback(upTo: Int(OwnedArtifactStore.imageLimit) - activeFallbackBytes - queuedBytes)
                 reservations.append(Reservation(id: id, generation: dropGeneration, cost: 1, requested: 1, completion: nil))
                 browserQueue.append((id, payload, quarantine))
             case .local, .rejected: break
@@ -407,7 +430,7 @@ public final class ShelfStore: ObservableObject {
             } else {
                 let source: URL?
                 switch payload {
-                case let .directImage(url), let .pinterest(url, _): source = url
+                case let .directImage(url, _, _), let .pinterest(url, _): source = url
                 case let .imageData(_, url): source = url
                 default: source = nil
                 }
@@ -421,8 +444,9 @@ public final class ShelfStore: ObservableObject {
                         })
                     } catch { result = .failure(error) }
                     guard let self else { return }
-                    let usedDroppedImage = (try? result.get())?.usedDroppedImage == true
-                    self.finishBrowser(id, result: result.map(\.artifact), source: source, usedDroppedImage: usedDroppedImage)
+                    let imported = try? result.get()
+                    self.finishBrowser(id, result: result.map(\.artifact), source: imported?.selectedSource ?? source,
+                                       usedDroppedImage: imported?.usedDroppedImage == true)
                     self.browserTask = nil
                     if self.browserActiveID == id {
                         self.browserActiveID = nil
@@ -479,7 +503,7 @@ public final class ShelfStore: ObservableObject {
         case let .success(artifact):
             let name = source?.lastPathComponent.isEmpty == false ? source!.lastPathComponent : "Browser image.\(artifact.url.pathExtension)"
             let entry = ShelfEntry(url: artifact.url, identityKey: "image:\(artifact.digest)", displayName: name,
-                                   byteCount: artifact.byteCount, kind: .ownedImage, sourceURL: source)
+                                   byteCount: artifact.byteCount, kind: .ownedImage, sourceURL: source, imageSize: artifact.imageSize)
             resolve(id, [(entry, nil, artifact)], notice: usedDroppedImage ? .addedDroppedImage : nil)
         case let .failure(error):
             let notice: BrowserImportNotice? = error is CancellationError ? nil : .failed(BrowserImportIssue.classify(error))
@@ -617,7 +641,6 @@ public final class ShelfStore: ObservableObject {
         guard let snapshot = ledger.beginOutbound(entryIDs: entryIDs) else { return nil }
         outboundAccess[snapshot.sessionID] = snapshot.entryIDs.compactMap { fileAccess[$0] }
         outboundArtifacts[snapshot.sessionID] = leases
-        if selected.contains(where: { $0.kind != .local }) { outboundCopy.insert(snapshot.sessionID) }
         notifyReadiness()
         return snapshot
     }
@@ -626,7 +649,10 @@ public final class ShelfStore: ObservableObject {
         outboundArtifacts[sessionID] ?? [:]
     }
 
-    func outboundIsCopy(_ sessionID: UUID) -> Bool { outboundCopy.contains(sessionID) }
+    package func externalDragOperations(for sessionID: UUID) -> NSDragOperation {
+        guard let snapshot = ledger.activeOutbound[sessionID] else { return [] }
+        return snapshot.copyOnly ? .copy : [.copy, .move]
+    }
 
     func canDiscardOutbound(sessionID: UUID) -> Bool {
         guard let snapshot = ledger.activeOutbound[sessionID] else { return false }
@@ -640,12 +666,11 @@ public final class ShelfStore: ObservableObject {
 
     public func finishOutbound(sessionID: UUID, operation: NSDragOperation) {
         guard outboundAccess.removeValue(forKey: sessionID) != nil else { return }
-        let copyOnly = outboundCopy.remove(sessionID) != nil
         outboundArtifacts.removeValue(forKey: sessionID)
         let discardWasAccepted = discardSessions.remove(sessionID) != nil
         let session = ledger.activeOutbound[sessionID]
-        let retired = ledger.finishOutbound(sessionID: sessionID, acceptedMove: !copyOnly && operation == .move,
-                                            acceptedCopy: copyOnly && operation == .copy)
+        let retired = ledger.finishOutbound(sessionID: sessionID, acceptedMove: operation == .move,
+                                            acceptedCopy: operation == .copy)
         if discardWasAccepted, operation == .generic, let session,
            let snapshot = ledger.remove(ids: Set(session.entryIDs)) {
             scheduleUndo(for: snapshot)
@@ -684,6 +709,53 @@ public final class ShelfStore: ObservableObject {
         requestVisibleThumbnails()
     }
 
+    func saveImageAs(_ id: UUID) {
+        Task {
+            do {
+                try await saveOwnedImage(id) { suggestedName, fileExtension in
+                    let panel = NSSavePanel()
+                    panel.title = "Save Image As…"
+                    panel.nameFieldStringValue = suggestedName
+                    if let type = UTType(filenameExtension: fileExtension) { panel.allowedContentTypes = [type] }
+                    let response: NSApplication.ModalResponse
+                    if let window = NSApp.keyWindow {
+                        response = await panel.beginSheetModal(for: window)
+                    } else {
+                        response = await panel.begin()
+                    }
+                    if response == .cancel { return nil }
+                    guard response == .OK, let url = panel.url else { throw CocoaError(.fileWriteUnknown) }
+                    return url
+                }
+            } catch {
+                NSApp.presentError(error)
+            }
+        }
+    }
+
+    package func saveOwnedImage(_ id: UUID, chooseDestination: @MainActor (String, String) async throws -> URL?) async throws {
+        guard let entry = entries.first(where: { $0.id == id && $0.kind == .ownedImage }),
+              let artifact = ownedEntries[id] else { return }
+        let ext = artifact.url.pathExtension
+        let name = ((entry.displayName as NSString).lastPathComponent as NSString).deletingPathExtension
+        let suggestion = (name.isEmpty || name.hasPrefix(".") ? "Image" : name) + "." + ext
+        guard let destination = try await chooseDestination(suggestion, ext) else { return }
+
+        try await Task.detached(priority: .utility) { [artifact] in
+            defer { withExtendedLifetime(artifact) {} }
+            let scoped = destination.startAccessingSecurityScopedResource()
+            defer { if scoped { destination.stopAccessingSecurityScopedResource() } }
+            // Session cleanup owns this directory. A saved copy must outlive that cleanup.
+            let session = artifact.url.deletingLastPathComponent().resolvingSymlinksInPath().standardizedFileURL
+            let target = destination.resolvingSymlinksInPath().standardizedFileURL
+            guard destination.isFileURL, !target.path.hasPrefix(session.path + "/") else {
+                throw CocoaError(.fileWriteNoPermission)
+            }
+            let data = try Data(contentsOf: artifact.url, options: .mappedIfSafe)
+            try data.write(to: destination, options: .atomic)
+        }.value
+    }
+
     public func revealInFinder(_ entry: ShelfEntry) {
         if entry.kind == .webLink { NSWorkspace.shared.open(entry.url) }
         else { NSWorkspace.shared.activateFileViewerSelecting([entry.url]) }
@@ -711,10 +783,11 @@ public final class ShelfStore: ObservableObject {
         let rearEntries = deckPreviewEntries
         let visible = visibleImageRows
         let rows = entries.lazy.filter {
-            $0.kind == .ownedImage && $0.id != frontID && visible.contains($0.id)
-        }.prefix(10)
+            ($0.isPhoto || $0.isPDF) && $0.id != frontID && visible.contains($0.id)
+        }.prefix(5) // 153 pt viewport, including partial rows at either edge.
         var sizes = Dictionary(uniqueKeysWithValues: rearEntries.map { ($0.id, 96) })
-        for entry in rows { sizes[entry.id] = 128 }
+        // A 32 pt row needs 64 px on Retina. Reuse a larger deck preview if present.
+        for entry in rows where sizes[entry.id] == nil { sizes[entry.id] = 64 }
         if let front { sizes[front.id] = 288 }
         let targets = entries.filter { sizes[$0.id] != nil }
         guard sizes != thumbnailSizes else { return }

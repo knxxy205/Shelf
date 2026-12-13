@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.1.7 — build 21
+
+- Offer Copy as well as Move for local-only drags so copy-only destinations can accept files. Browser photos expose a local file representation as well as a Finder file promise.
+- Pin cards for repeated use; drag individual rows directly from the compact Shelf Items list. Right-click and row actions share menu symbols.
+- Copy full-resolution image pixels as PNG or save the exact imported file. Render first-page PDF previews.
+- Prefer higher-resolution browser photo sources when available. Compare validated pixel dimensions and retain a fallback from the same drop if needed. Show actual imported dimensions without upscaling.
+- Reuse deck thumbnails in the list, defer menu controls until needed, and include a new themed Universal installer.
+
+Requires macOS 14 or later. Built for Intel and Apple Silicon; native checks and launch were verified on Intel. Site and drop-target compatibility vary. The installer is ad hoc signed and not notarized.
+
 ## 0.1.6 — build 16
 
 - Summon Shelf during compatible browser link and image drags, including Safari's WebKit URL/title representation.

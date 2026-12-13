@@ -2,6 +2,20 @@ import Foundation
 
 public enum ShelfEntryKind: String, Sendable, Hashable { case local, webLink, ownedImage }
 
+public struct ShelfImageSize: Hashable, Sendable {
+    public let width: Int
+    public let height: Int
+
+    package init?(width: Int, height: Int) {
+        guard width > 0, height > 0, width <= 16_384, height <= 16_384,
+              width * height <= 40_000_000 else { return nil }
+        self.width = width
+        self.height = height
+    }
+
+    package var pixels: Int { width * height }
+}
+
 public struct ShelfEntry: Identifiable, Hashable, Sendable {
     public let kind: ShelfEntryKind
     public let sourceURL: URL?
@@ -11,6 +25,9 @@ public struct ShelfEntry: Identifiable, Hashable, Sendable {
     public let displayName: String
     public let isDirectory: Bool
     public let byteCount: Int64?
+    public let imageSize: ShelfImageSize?
+    public fileprivate(set) var isKept = false
+    public var requiresCopy: Bool { isKept || kind != .local }
 
     public init(
         id: UUID = UUID(),
@@ -20,8 +37,10 @@ public struct ShelfEntry: Identifiable, Hashable, Sendable {
         isDirectory: Bool = false,
         byteCount: Int64? = nil,
         kind: ShelfEntryKind = .local,
-        sourceURL: URL? = nil
+        sourceURL: URL? = nil,
+        imageSize: ShelfImageSize? = nil
     ) {
+        self.imageSize = imageSize
         self.kind = kind
         self.sourceURL = sourceURL
         self.id = id
@@ -180,6 +199,13 @@ public struct ShelfLedger: Sendable {
         entries[index] = entry
     }
 
+    public mutating func toggleKeep(_ id: UUID) {
+        // Keep the operation offered at drag start consistent through completion.
+        guard !activeOutbound.values.contains(where: { $0.entryIDs.contains(id) }),
+              let index = entries.firstIndex(where: { $0.id == id }) else { return }
+        entries[index].isKept.toggle()
+    }
+
     public mutating func beginOutbound(entryIDs: [UUID]) -> OutboundSnapshot? {
         let selected = entries.filter { entryIDs.contains($0.id) }
         guard !selected.isEmpty else { return nil }
@@ -187,7 +213,7 @@ public struct ShelfLedger: Sendable {
             sessionID: UUID(),
             entryIDs: selected.map(\.id),
             identityKeys: selected.map(\.identityKey),
-            copyOnly: selected.contains { $0.kind != .local }
+            copyOnly: selected.contains(where: \.requiresCopy)
         )
         activeOutbound[snapshot.sessionID] = snapshot
         return snapshot
@@ -196,8 +222,8 @@ public struct ShelfLedger: Sendable {
     @discardableResult
     public mutating func finishOutbound(sessionID: UUID, acceptedMove: Bool, acceptedCopy: Bool = false) -> [ShelfEntry] {
         guard let snapshot = activeOutbound.removeValue(forKey: sessionID) else { return [] }
-        guard snapshot.copyOnly ? acceptedCopy : acceptedMove else { return [] }
-        let ids = Set(snapshot.entryIDs)
+        guard acceptedCopy || (!snapshot.copyOnly && acceptedMove) else { return [] }
+        let ids = Set(snapshot.entryIDs).subtracting(entries.lazy.filter(\.isKept).map(\.id))
         let retired = entries.filter { ids.contains($0.id) }
         entries.removeAll { ids.contains($0.id) }
         if let selectedEntryID, ids.contains(selectedEntryID) { self.selectedEntryID = entries.first?.id }

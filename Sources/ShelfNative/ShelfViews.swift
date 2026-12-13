@@ -53,7 +53,7 @@ public struct ShelfPanelView: View {
         }
         .sheet(isPresented: $showingBrowser, onDismiss: { store.setVisibleImageRows([]) }) {
             ShelfBrowserView(store: store)
-                .frame(width: 370, height: min(430, max(164, CGFloat(store.entries.count) * 62 + 55)))
+                .frame(width: 300, height: store.entries.isEmpty ? 140 : min(190, 45 + CGFloat(store.entries.count) * 42))
                 .environment(\.colorScheme, theme.colorScheme)
         }
         .environment(\.colorScheme, theme.colorScheme)
@@ -212,7 +212,7 @@ public struct ShelfPanelView: View {
         }
         if let message = store.statusMessage { return ("info.circle", message) }
         if store.hasPendingImports { return ("hourglass", "Adding to Shelf…") }
-        return ("hand.draw", store.copiesAll ? "Drag to Copy All" : "Drag to Move All")
+        return ("hand.draw", store.copiesAll ? "Drag to Copy All" : "Drag Files Out")
     }
 
     private var filledState: some View {
@@ -251,18 +251,18 @@ public struct ShelfPanelView: View {
                 .help("Empty Shelf and close it. Your files stay in Finder.")
                 Spacer()
                 if let front = store.frontEntry {
-                    Label(front.kind == .local ? "Move One" : "Copy One", systemImage: "arrow.up.right.square")
+                    Label(front.requiresCopy ? "Copy One" : "Drag One Out", systemImage: "arrow.up.right.square")
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(foreground)
                         .padding(.horizontal, 10).frame(height: 30)
                         .background(Color.accentColor.opacity(0.14), in: RoundedRectangle(cornerRadius: 7))
                         .overlay { RoundedRectangle(cornerRadius: 7).strokeBorder(Color.accentColor.opacity(0.42)).allowsHitTesting(false) }
                         .overlay { OutboundDragSurface(selection: .front, store: store, onClick: openBrowser) }
-                        .accessibilityLabel("\(front.kind == .local ? "Move One" : "Copy One"), \(front.displayName)")
+                        .accessibilityLabel("\(front.requiresCopy ? "Copy One" : "Drag One Out"), \(front.displayName)")
                         .accessibilityHint("Drag this item out. Activate to choose a different item.")
                         .accessibilityAddTraits(.isButton)
                         .accessibilityAction { openBrowser() }
-                        .help("\(front.kind == .local ? "Move" : "Copy") \(front.displayName). Click to choose an item.")
+                        .help("\(front.requiresCopy ? "Copy" : "Drag") \(front.displayName). Click to choose an item.")
                 }
             }
             .padding(.horizontal, 14)
@@ -287,6 +287,13 @@ public struct ShelfPanelView: View {
                             .opacity(deckHovered || store.isDropTargeted ? 1 : 0)
                             .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: deckHovered)
                     }
+                    .overlay(alignment: .topTrailing) {
+                        if front.isKept {
+                            Image(systemName: "pin.fill").font(.system(size: 10, weight: .medium))
+                                .frame(width: 20, height: 20).background(theme.surface, in: Circle())
+                                .shadow(color: .black.opacity(0.15), radius: 1).padding(5)
+                        }
+                    }
                     .offset(y: 3)
             }
         }
@@ -295,10 +302,10 @@ public struct ShelfPanelView: View {
         .overlay {
             OutboundDragSurface(selection: .all, store: store, onClick: openBrowser)
                 .accessibilityElement()
-                .accessibilityLabel("\(store.copiesAll ? "Copy All" : "Move All"), \(countLabel)")
+                .accessibilityLabel("\(store.copiesAll ? "Copy All" : "Drag Files Out"), \(countLabel)")
                 .accessibilityValue(store.frontEntry.map { "Front card, \($0.kind == .webLink ? $0.url.absoluteString : $0.displayName)" } ?? "")
-                .accessibilityHint(store.copiesAll ? "Drag to copy all items. Activate to browse them." : "Drag to move all items. Activate to browse them.")
-                .help(store.copiesAll ? "Copy All. Cards leave Shelf after the destination accepts the drop." : "Move All")
+                .accessibilityHint(store.copiesAll ? "Drag to copy all items. Activate to browse them." : "Drag all files to copy or move them. Activate to browse them.")
+                .help(store.copiesAll ? "Copy all items. Kept cards stay on Shelf." : "Drag Files Out")
                 .accessibilityAddTraits(.isButton)
                 .accessibilityAction { openBrowser() }
         }
@@ -409,6 +416,7 @@ private struct FileCardView: View {
     private var fileDetail: String {
         let ext = entry.url.pathExtension.uppercased()
         let kind = entry.isDirectory ? "Folder" : ext.isEmpty ? "File" : ext
+        if let size = entry.imageSize { return "\(size.width)×\(size.height) · \(kind)" }
         if let bytes = entry.byteCount {
             return "\(kind) · \(ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file))"
         }
@@ -424,7 +432,11 @@ private struct FileCardView: View {
                 VStack(alignment: .leading, spacing: 0) {
                     ZStack {
                         theme.inset
-                        if let image {
+                        if entry.isPDF, let image {
+                            theme.inset
+                            Image(nsImage: image).resizable().scaledToFit().padding(5)
+                                .shadow(color: .black.opacity(0.20), radius: 2, y: 1)
+                        } else if let image {
                             Image(nsImage: image).resizable()
                                 .aspectRatio(contentMode: fillsPhoto ? .fill : .fit)
                                 .frame(width: fillsPhoto ? 116 : 112, height: fillsPhoto ? 106 : 104)
@@ -442,7 +454,7 @@ private struct FileCardView: View {
                         Text(entry.displayName).font(.system(size: 11, weight: .semibold))
                             .lineLimit(2).truncationMode(.tail)
                         Text(fileDetail).font(.system(size: 10)).foregroundStyle(.secondary)
-                            .lineLimit(1)
+                            .lineLimit(1).minimumScaleFactor(0.85)
                     }
                     .padding(.horizontal, 9)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
@@ -487,6 +499,8 @@ private struct ShelfBrowserView: View {
     @ObservedObject var store: ShelfStore
     @Environment(\.dismiss) private var dismiss
     private let viewport = "shelf-items-viewport"
+    @State private var copyError: String?
+    @State private var copied: UUID?
 
     var body: some View {
         VStack(spacing: 0) {
@@ -495,10 +509,15 @@ private struct ShelfBrowserView: View {
                 Text(store.entries.count, format: .number)
                     .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                 Spacer()
-                Button("Done") { dismiss() }.keyboardShortcut(.defaultAction)
+                if store.copyingImageID != nil {
+                    ProgressView().controlSize(.small).accessibilityLabel("Copying image")
+                } else if copied != nil {
+                    Label("Copied", systemImage: "checkmark").font(.caption).foregroundStyle(.secondary)
+                }
+                Button("Done") { dismiss() }.controlSize(.small).keyboardShortcut(.cancelAction)
             }
             .padding(.horizontal, 16)
-            .frame(height: 46)
+            .frame(height: 36)
             Divider()
             if store.entries.isEmpty {
                 ContentUnavailableView("Shelf is empty", systemImage: "tray", description: Text("Drop files onto Shelf to stage them."))
@@ -510,7 +529,7 @@ private struct ShelfBrowserView: View {
                             ForEach(store.entries) { entry in
                                 row(for: entry)
                                     .background {
-                                        if entry.kind == .ownedImage {
+                                        if entry.isPhoto || entry.isPDF {
                                             GeometryReader { row in
                                                 let frame = row.frame(in: .named(viewport))
                                                 Color.clear.preference(key: VisibleImageRows.self, value: bounds.intersects(frame) ? [entry.id] : [])
@@ -530,6 +549,15 @@ private struct ShelfBrowserView: View {
             }
         }
         .background(store.theme.canvas)
+        .onChange(of: store.entries.isEmpty) { _, empty in if empty { dismiss() } }
+        .task(id: copied) {
+            guard copied != nil else { return }
+            try? await Task.sleep(for: .seconds(2))
+            if !Task.isCancelled { copied = nil }
+        }
+        .alert("Couldn’t copy image", isPresented: Binding(get: { copyError != nil }, set: { if !$0 { copyError = nil } })) {
+            Button("OK") { copyError = nil }
+        } message: { Text(copyError ?? "") }
     }
 
     private func row(for entry: ShelfEntry) -> some View {
@@ -544,19 +572,22 @@ private struct ShelfBrowserView: View {
             } label: {
                 HStack(spacing: 10) {
                     rowIcon(for: entry)
-                        .frame(width: 44, height: 44)
+                        .frame(width: 32, height: 32)
                         .background(store.theme.inset, in: RoundedRectangle(cornerRadius: 6))
                         .clipShape(RoundedRectangle(cornerRadius: 6))
                         .accessibilityHidden(true)
                     VStack(alignment: .leading, spacing: 3) {
-                        Text(title).font(.subheadline.weight(.medium)).lineLimit(2)
+                        Text(title).font(.subheadline.weight(.medium)).lineLimit(1).truncationMode(.middle)
                         if let detail {
                             Text(detail).font(.caption).foregroundStyle(.secondary)
                                 .lineLimit(1).truncationMode(.middle)
                         }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    if selected {
+                    if entry.isKept {
+                        Image(systemName: "pin.fill").font(.caption).foregroundStyle(.secondary).accessibilityLabel("Kept on Shelf")
+                    }
+                    if selected && store.entries.count > 1 {
                         Image(systemName: "checkmark.circle.fill").foregroundStyle(Color.accentColor)
                             .accessibilityHidden(true)
                     }
@@ -564,32 +595,59 @@ private struct ShelfBrowserView: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .overlay {
+                OutboundDragSurface(selection: .row(entry.id), store: store) {
+                    store.select(entry.id)
+                    dismiss()
+                }.accessibilityHidden(true)
+            }
             .accessibilityLabel(title)
             .accessibilityAddTraits(selected ? .isSelected : [])
-            .accessibilityHint("Bring this item to the front")
-            .help(entry.kind == .webLink ? entry.url.absoluteString : entry.displayName)
+            .accessibilityHint("Click to bring to front or drag this item out")
+            .help(entry.kind == .webLink ? entry.url.absoluteString : [entry.displayName, entry.sourceURL?.host].compactMap { $0 }.joined(separator: " · "))
             Menu {
                 rowActions(for: entry)
             } label: {
                 Image(systemName: "ellipsis").frame(width: 24, height: 28)
             }
             .menuStyle(.borderlessButton)
+            .labelStyle(.titleAndIcon)
             .menuIndicator(.hidden)
             .fixedSize()
             .accessibilityLabel("Actions for \(title)")
         }
         .padding(.horizontal, 8)
-        .padding(.vertical, 6)
-        .background(selected ? Color.accentColor.opacity(0.10) : Color.clear, in: RoundedRectangle(cornerRadius: 8))
+        .padding(.vertical, 4)
+        .background(selected && store.entries.count > 1 ? Color.accentColor.opacity(0.10) : Color.clear, in: RoundedRectangle(cornerRadius: 8))
         .contextMenu { rowActions(for: entry) }
+    }
+
+    private func command(_ item: ShelfItemCommand, title: String? = nil, action: @escaping () -> Void) -> some View {
+        Button(role: item == .remove ? .destructive : nil, action: action) {
+            Label(title ?? item.rawValue, systemImage: item.symbol).labelStyle(.titleAndIcon)
+        }
     }
 
     @ViewBuilder
     private func rowActions(for entry: ShelfEntry) -> some View {
-        Button("Bring to front") { store.select(entry.id); dismiss() }
-        Button(entry.kind == .webLink ? "Open Link" : "Reveal in Finder") { store.revealInFinder(entry) }
+        command(entry.isKept ? .unpin : .pin) { store.toggleKeep(entry.id) }
+        command(.front) { store.select(entry.id); dismiss() }
+        if entry.isPhoto {
+            command(.copy, title: store.copyingImageID == entry.id ? "Copying…" : nil) {
+                Task {
+                    copied = nil
+                    do { if try await store.copyImage(entry.id) { copied = UUID() } }
+                    catch OwnedArtifactStore.Failure.oversized { copyError = "Choose an image up to 20 MB and 40 megapixels." }
+                    catch { copyError = "Shelf couldn’t read or copy this image." }
+                }
+            }.disabled(store.copyingImageID != nil)
+        }
+        if entry.kind == .ownedImage {
+            command(.save) { store.saveImageAs(entry.id) }
+        }
         Divider()
-        Button("Remove from Shelf", role: .destructive) { store.remove(entry.id) }
+        command(entry.kind == .webLink ? .open : .reveal) { store.revealInFinder(entry) }
+        command(.remove) { store.remove(entry.id) }
     }
 
     @ViewBuilder
@@ -598,7 +656,11 @@ private struct ShelfBrowserView: View {
             Image(systemName: "link").font(.system(size: 17, weight: .medium))
                 .foregroundStyle(Color.accentColor)
         } else if let image = store.thumbnails[entry.id] {
-            Image(nsImage: image).resizable().scaledToFit()
+            if entry.isPDF {
+                Image(nsImage: image).resizable().scaledToFit().padding(2).shadow(radius: 1)
+            } else {
+                Image(nsImage: image).resizable().scaledToFill()
+            }
         } else if entry.kind == .ownedImage {
             Image(systemName: "photo").foregroundStyle(.secondary)
         } else {
@@ -609,8 +671,14 @@ private struct ShelfBrowserView: View {
     private func rowSource(for entry: ShelfEntry) -> String? {
         switch entry.kind {
         case .webLink: nil
-        case .ownedImage: entry.sourceURL?.host ?? "Browser image"
-        case .local: entry.url.deletingLastPathComponent().lastPathComponent
+        case .ownedImage:
+            [entry.imageSize.map { "\($0.width)×\($0.height)" },
+             entry.byteCount.map { ByteCountFormatter.string(fromByteCount: $0, countStyle: .file) },
+             entry.url.pathExtension.uppercased()].compactMap { $0 }.joined(separator: " · ")
+        case .local:
+            [entry.isPDF ? "PDF" : nil, entry.url.deletingLastPathComponent().lastPathComponent,
+             entry.byteCount.map { ByteCountFormatter.string(fromByteCount: $0, countStyle: .file) }]
+                .compactMap { $0 }.joined(separator: " · ")
         }
     }
 }

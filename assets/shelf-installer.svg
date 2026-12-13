@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="640" height="300" viewBox="0 0 640 300">
+  <defs>
+    <linearGradient id="mist" x1="0" y1="1" x2="1" y2="0">
+      <stop stop-color="#D4EBE9"/><stop offset=".32" stop-color="#F1F8F8"/>
+      <stop offset=".68" stop-color="#F8FBFC"/><stop offset="1" stop-color="#DDEBED"/>
+    </linearGradient>
+    <linearGradient id="paper" x1="0" y1="0" x2=".35" y2="1">
+      <stop stop-color="#FFFFFF" stop-opacity=".72"/><stop offset="1" stop-color="#7CB3B6" stop-opacity=".16"/>
+    </linearGradient>
+    <linearGradient id="rim" x1="0" y1="0" x2="1" y2="1">
+      <stop stop-color="#FFFFFF"/><stop offset="1" stop-color="#96BEBF" stop-opacity=".65"/>
+    </linearGradient>
+  </defs>
+  <rect width="640" height="300" fill="url(#mist)"/>
+  <!-- Three offset sheets echo the Shelf mark. Keep the middle clear for Finder labels. -->
+  <g fill="url(#paper)" stroke="url(#rim)" stroke-width="1.5">
+    <g transform="translate(-88 189) rotate(-24)">
+      <rect x="0" y="0" width="142" height="208" rx="24"/>
+      <rect x="-23" y="21" width="142" height="208" rx="24"/>
+      <rect x="-46" y="42" width="142" height="208" rx="24"/>
+    </g>
+    <g transform="translate(548 -124) rotate(21)">
+      <rect x="0" y="0" width="146" height="202" rx="24"/>
+      <rect x="22" y="-21" width="146" height="202" rx="24"/>
+      <rect x="44" y="-42" width="146" height="202" rx="24"/>
+    </g>
+  </g>
+  <g fill="none" stroke-linejoin="round" stroke-linecap="round" stroke-width="6">
+    <path d="M293 177h1" stroke="#ACCACD"/>
+    <path d="M305 177h2" stroke="#739FA3"/>
+    <path d="M318 177h27m-15-15 15 15-15 15" stroke="#294D54"/>
+  </g>
+</svg>

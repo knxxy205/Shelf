@@ -146,7 +146,17 @@ struct SettingsRootView: View {
                     Text(versionLabel).font(.callout).foregroundStyle(.secondary)
                 }
             }
-            if appVersion == "0.1.6" {
+            if appVersion == "0.1.7" {
+                SettingsGroup("What’s New in 0.1.7", theme: store.theme) {
+                    helpRow("Shelf Items", "Drag a row directly to another app. Right-click a card or row to pin it for repeated drops, unpin it, or copy a photo. PDFs show their first page.", symbol: "list.bullet")
+                    Divider()
+                    helpRow("Browser photos", "Shelf checks available image sources and shows the imported pixel dimensions. If a site only shares a preview, drag the original file from Finder.", symbol: "photo")
+                    Divider()
+                    helpRow("Export photos", "Drag files or photos to a compatible app. Save Image As… keeps the imported file at its full resolution.", symbol: "square.and.arrow.up")
+                    Divider()
+                    helpRow("Menus and memory", "The ••• menu uses the same icons as right-click. Shelf reuses card previews in the list and loads menu controls on demand.", symbol: "menubar.rectangle")
+                }
+            } else if appVersion == "0.1.6" {
                 SettingsGroup("What’s New in 0.1.6", theme: store.theme) {
                     helpRow("Shelf Items and cards", "The front card fits the whole image. Photo cards behind it use the same layout with a cropped preview that fills the photo area. Visible browser photos also get thumbnails in Shelf Items.", symbol: "photo.on.rectangle")
                     Divider()
@@ -164,7 +174,7 @@ struct SettingsRootView: View {
             SettingsGroup("Using Shelf", theme: store.theme) {
                 helpRow("Stage items", "Open Shelf from the menu bar or shortcut, then drop files, web links, or browser images. Pinterest photo links try the best available public image; other page links stay links unless the browser supplies an image.", symbol: "tray.and.arrow.down")
                 Divider()
-                helpRow("Move or copy", "Local files use Move. Links, imported images, and mixed stacks use Copy. When the destination accepts the drop, those cards leave Shelf. Cancelling keeps them here.", symbol: "arrow.up.right.square")
+                helpRow("Move or copy", "Local files support Copy for uploads and Move for file transfers. Links, imported images, and mixed stacks use Copy. When the destination accepts the drop, those cards leave Shelf. Cancelling keeps them here.", symbol: "arrow.up.right.square")
                 Divider()
                 helpRow("Clear the shelf", "Clear All drops every reference and closes the panel. Trash offers Undo for removed items. Your files stay in place when you clear or remove them.", symbol: "trash")
             }

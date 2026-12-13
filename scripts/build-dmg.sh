@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-VERSION="${SHELF_APP_VERSION:-$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$ROOT/Resources/Info.plist')}"
+VERSION="${SHELF_APP_VERSION:-$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$ROOT/Resources/Info.plist")}"
 if [[ ! "$VERSION" =~ ^[0-9]+(\.[0-9]+){0,2}$ ]]; then
   printf 'Invalid SHELF_APP_VERSION\n' >&2
   exit 2
@@ -25,12 +25,22 @@ mkdir -p "$(dirname "$OUTPUT")"
 STAGING="$(mktemp -d "${TMPDIR:-/tmp}/shelf-dmg.XXXXXX")"
 trap 'rm -rf "$STAGING"' EXIT
 
-PAYLOAD="$STAGING/payload"
-mkdir "$PAYLOAD"
-SHELF_APP_ARCH=universal SHELF_APP_OUTPUT="$PAYLOAD/Shelf.app" "$ROOT/scripts/build-app.sh" release
-ln -s /Applications "$PAYLOAD/Applications"
-
-hdiutil create -srcfolder "$PAYLOAD" -volname Shelf -fs HFS+ -format UDZO -imagekey zlib-level=9 "$STAGING/Shelf.dmg"
+DMGBUILD="${SHELF_DMGBUILD:-$ROOT/.build/dmg-tools/bin/dmgbuild}"
+if [[ ! -x "$DMGBUILD" ]]; then
+  printf 'Install dmgbuild 1.6.7 following README.md (Build DMG), or set SHELF_DMGBUILD.\n' >&2
+  exit 2
+fi
+NAME="${SHELF_DMG_NAME:-Shelf}"
+if [[ ! "$NAME" =~ ^Shelf([[:space:]][A-Za-z0-9]+)*$ ]]; then
+  printf 'Use Shelf with optional space-separated QA labels for SHELF_DMG_NAME.\n' >&2
+  exit 2
+fi
+APP="$STAGING/$NAME.app"
+SHELF_APP_ARCH=universal SHELF_APP_OUTPUT="$APP" "$ROOT/scripts/build-app.sh" release
+swift "$ROOT/scripts/make-dmg-background.swift" "$ROOT/assets/shelf-installer.svg" \
+  "$ROOT/assets/shelf-offset-provisional.svg" "$STAGING"
+"$DMGBUILD" -s "$ROOT/scripts/dmg-settings.py" -D "app=$APP" \
+  -D "background=$STAGING/install.png" "$NAME" "$STAGING/Shelf.dmg"
 if [[ "$SIGN_IDENTITY" != - ]]; then
   codesign --sign "$SIGN_IDENTITY" --timestamp "$STAGING/Shelf.dmg"
   codesign --verify --verbose=2 "$STAGING/Shelf.dmg"

@@ -38,7 +38,7 @@ final class ThumbnailService {
     }
 
     private var active: (id: UUID, maxPixels: Int, token: UUID, request: QLThumbnailGenerator.Request?)?
-    private lazy var imageQueue = DispatchQueue(label: "app.shelf.mac.image-preview", qos: .utility)
+    private lazy var imageQueue = DispatchQueue(label: "app.shelf.mac.image-preview", qos: .utility, autoreleaseFrequency: .workItem)
     private var outstanding: Set<UUID> = []
     var hasWork: Bool { !outstanding.isEmpty || active != nil }
     var onActivityChange: (() -> Void)?
@@ -61,14 +61,15 @@ final class ThumbnailService {
         guard active == nil, outstanding.isEmpty, !pending.isEmpty else { return }
         let job = pending.removeFirst()
         let token = UUID()
-        if job.artifact != nil {
+        let isPDF = job.url.pathExtension.lowercased() == "pdf"
+        if job.artifact != nil || isPDF {
             outstanding.insert(token)
             active = (job.id, job.maxPixels, token, nil)
             onActivityChange?()
             imageQueue.async { [weak self, job] in
                 let options = [kCGImageSourceShouldCache: false] as CFDictionary
-                let source = CGImageSourceCreateWithURL(job.url as CFURL, options)
-                let image = source.flatMap { CGImageSourceCreateThumbnailAtIndex($0, 0, [
+                let source = isPDF ? nil : CGImageSourceCreateWithURL(job.url as CFURL, options)
+                let image = isPDF ? ShelfMedia.firstPage(job.url, maxPixels: job.maxPixels) : source.flatMap { CGImageSourceCreateThumbnailAtIndex($0, 0, [
                     kCGImageSourceCreateThumbnailFromImageAlways: true,
                     kCGImageSourceCreateThumbnailWithTransform: true,
                     kCGImageSourceThumbnailMaxPixelSize: job.maxPixels,
@@ -81,10 +82,13 @@ final class ThumbnailService {
             }
             return
         }
+        // A local file needs the same pixel budget as its browser counterpart.
+        let scale = min(3, NSScreen.screens.map(\.backingScaleFactor).max() ?? 2)
+        let side = min(96, CGFloat(job.maxPixels) / scale)
         let request = QLThumbnailGenerator.Request(
             fileAt: job.url,
-            size: CGSize(width: 96, height: 86),
-            scale: min(3, NSScreen.screens.map(\.backingScaleFactor).max() ?? 2),
+            size: CGSize(width: side, height: min(side, 86)),
+            scale: scale,
             representationTypes: .thumbnail
         )
         active = (job.id, job.maxPixels, token, request)
@@ -279,13 +283,14 @@ final class DropReceiverView: NSView {
 }
 
 package enum ShelfDragSelection {
-    case all, front
+    case all, front, row(UUID)
 
     @MainActor
     package func entries(in store: ShelfStore) -> [ShelfEntry] {
         switch self {
         case .all: store.entries
         case .front: store.frontEntry.map { [$0] } ?? []
+        case .row(let id): store.entries.filter { $0.id == id }
         }
     }
 
@@ -332,9 +337,9 @@ package enum ShelfDragSelection {
     }
 }
 
-/// Finder receives a real file promise rather than a short-lived cache URL.
+/// Both export paths can fulfill a Finder file promise.
 /// The provider strongly owns its delegate (AppKit's delegate property is weak).
-package class OwnedImagePasteboardWriter: NSFilePromiseProvider {
+package class ArtifactPromiseWriter: NSFilePromiseProvider {
     package let artifact: OwnedArtifact
     private let fulfillment: ArtifactPromiseDelegate
     package init(artifact: OwnedArtifact) {
@@ -366,7 +371,18 @@ private final class ArtifactPromiseDelegate: NSObject, NSFilePromiseProviderDele
     }
 }
 
-package final class LinkPasteboardWriter: OwnedImagePasteboardWriter {
+package final class OwnedImagePasteboardWriter: ArtifactPromiseWriter {
+    package override func writableTypes(for pasteboard: NSPasteboard) -> [NSPasteboard.PasteboardType] {
+        [.fileURL] + super.writableTypes(for: pasteboard).filter { $0 != .fileURL }
+    }
+
+    package override func pasteboardPropertyList(forType type: NSPasteboard.PasteboardType) -> Any? {
+        if type == .fileURL { return artifact.exportFileURL().absoluteString }
+        return super.pasteboardPropertyList(forType: type)
+    }
+}
+
+package final class LinkPasteboardWriter: ArtifactPromiseWriter {
     let url: URL
     package init(url: URL, artifact: OwnedArtifact) { self.url = url; super.init(artifact: artifact) }
     package override func writableTypes(for pasteboard: NSPasteboard) -> [NSPasteboard.PasteboardType] {
@@ -400,7 +416,22 @@ final class OutboundDragSourceView: NSView, NSDraggingSource {
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
+    override func menu(for event: NSEvent) -> NSMenu? {
+        guard let store else { return nil }
+        let entry: ShelfEntry?
+        switch selection {
+        case .row(let id): entry = store.entries.first { $0.id == id }
+        case .front, .all: entry = store.frontEntry
+        }
+        return entry.map { store.itemMenu(for: $0) }
+    }
+
     override func mouseDown(with event: NSEvent) {
+        if event.modifierFlags.contains(.control) {
+            mouseDownPoint = nil
+            if let menu = menu(for: event) { NSMenu.popUpContextMenu(menu, with: event, for: self) }
+            return
+        }
         mouseDownPoint = event.locationInWindow
     }
 
@@ -425,8 +456,9 @@ final class OutboundDragSourceView: NSView, NSDraggingSource {
     }
 
     func draggingSession(_ session: NSDraggingSession, sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation {
-        let operation: NSDragOperation = activeSessionID.map { store?.outboundIsCopy($0) == true ? .copy : .move } ?? .move
-        return context == .outsideApplication ? operation : .generic
+        guard context == .outsideApplication else { return .generic }
+        guard let activeSessionID, let store else { return [] }
+        return store.externalDragOperations(for: activeSessionID)
     }
 
     func draggingSession(_ session: NSDraggingSession, endedAt screenPoint: NSPoint, operation: NSDragOperation) {

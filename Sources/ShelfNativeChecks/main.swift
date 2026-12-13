@@ -6,6 +6,8 @@ try await ShelfNativeChecks.main()
 struct ShelfNativeChecks {
     @MainActor
     static func main() async throws {
+        // NSMenu dispatches target/action through NSApp, including in this CLI test host.
+        _ = NSApplication.shared
         try PinterestChecks.run()
         try await PinterestDownloadChecks.run()
         try checkFinderDragRouting()
@@ -78,12 +80,18 @@ struct ShelfNativeChecks {
         let cancelled = try require(store.beginOutbound(entryIDs: [valid.id]), "cancelled outbound snapshot")
         store.finishOutbound(sessionID: cancelled.sessionID, operation: [])
         try check(store.entries.contains(where: { $0.id == valid.id }), "cancel preserves the PNG")
-        let copy = try require(store.beginOutbound(entryIDs: [valid.id]), "unsupported copy snapshot")
+        let copy = try require(store.beginOutbound(entryIDs: [valid.id]), "local upload snapshot")
+        try check(store.externalDragOperations(for: copy.sessionID) == [.copy, .move], "copy-only upload targets and move destinations can negotiate local file drags")
         store.finishOutbound(sessionID: copy.sessionID, operation: .copy)
-        try check(store.entries.contains(where: { $0.id == valid.id }), "a copy acknowledgement does not retire a cut")
-        let accepted = try require(store.beginOutbound(entryIDs: [valid.id]), "accepted move snapshot")
+        try check(!store.entries.contains(where: { $0.id == valid.id }) && (try Data(contentsOf: validURL)) == png, "accepted local upload retires the card and preserves original bytes")
+        _ = await withCheckedContinuation { continuation in
+            store.stageDrop([validURL]) { continuation.resume(returning: $0) }
+        }
+        let restagedFeedback = store.dropFeedbackID
+        let restaged = try require(store.entries.first(where: { $0.url == validURL }), "restaged PNG")
+        let accepted = try require(store.beginOutbound(entryIDs: [restaged.id]), "accepted move snapshot")
         store.finishOutbound(sessionID: accepted.sessionID, operation: .move)
-        try check(!store.entries.contains(where: { $0.id == valid.id }), "accepted move retires only the PNG reference")
+        try check(!store.entries.contains(where: { $0.id == restaged.id }), "accepted move retires only the PNG reference")
         let discardIDs = store.entries.map(\.id)
         let unrelated = try require(store.beginOutbound(entryIDs: discardIDs), "unrelated local session")
         store.finishOutbound(sessionID: unrelated.sessionID, operation: .generic)
@@ -105,12 +113,127 @@ struct ShelfNativeChecks {
             store.finishOutbound(sessionID: lateTrash.sessionID, operation: .generic)
             store.undo()
         }
-        try check(ignoredDrop.added == 0 && ignoredDrop.rejected == 1 && store.dropFeedbackID == acceptedFeedback, "Clear All invalidates an older unresolved drop without replaying feedback")
+        try check(ignoredDrop.added == 0 && ignoredDrop.rejected == 1 && store.dropFeedbackID == restagedFeedback, "Clear All invalidates an older unresolved drop without replaying feedback")
         try check(store.entries.isEmpty && store.selectedEntryID == nil && !store.isUndoAvailable, "Clear All empties the shelf without Undo and stays empty after late completions")
         try check(Data(contentsOf: validURL) == png && files.fileExists(atPath: noPreviewURL.path), "original files are unchanged")
         store.hideDidOccur()
         print("PASS: immediate Clear All, outbound completion, and in-app trash with Undo preserve files")
+        try await checkImageExport(store: store, original: validURL, directory: directory, png: png)
+        try await checkPDFRows(store: store, original: validURL, directory: directory)
         try await BrowserChecks.run()
+    }
+
+    @MainActor
+    private static func checkImageExport(store: ShelfStore, original: URL, directory: URL, png: Data) async throws {
+        store.artifactBaseForValidation = directory.appendingPathComponent("export-artifacts")
+        _ = await withCheckedContinuation { continuation in
+            store.stageDrop([original]) { continuation.resume(returning: $0) }
+        }
+        let local = try require(store.entries.first, "local photo fixture")
+        try await store.saveOwnedImage(local.id) { _, _ in
+            throw CheckFailure.failed("Local originals must never offer Save Image As")
+        }
+        try check(store.stageBrowserDrop([.imageData(png, source: nil)]), "import export fixture")
+        let deadline = ContinuousClock.now + .seconds(5)
+        while !store.entries.contains(where: { $0.kind == .ownedImage }) && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let owned = try require(store.entries.first(where: { $0.kind == .ownedImage }), "owned photo fixture")
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        for photo in [local, owned] {
+            let menu = store.itemMenu(for: photo)
+            try check(menu.items.allSatisfy { $0.isSeparatorItem || $0.image != nil }, "photo menu commands have valid SF Symbols")
+            try check(menu.item(withTitle: "Copy Image")?.isEnabled == true &&
+                      (menu.item(withTitle: "Save Image As…") != nil) == (photo.kind == .ownedImage) &&
+                      menu.item(withTitle: "Reveal in Finder") != nil, "contextual image commands match ownership")
+            let didCopy = try await store.copyImage(photo.id, to: board)
+            let bytes = try require(board.data(forType: .png), "clipboard PNG")
+            let image = try require(NSBitmapImageRep(data: bytes), "readable PNG")
+            try check(didCopy && image.pixelsWide == 48 && image.pixelsHigh == 32 && board.data(forType: .fileURL) == nil,
+                      "both sources copy actual pixels at original size")
+        }
+        try check(store.entries.count == 2, "copy leaves both cards staged")
+        print("PASS: local and imported Copy Image produce full-size PNG on an isolated pasteboard")
+        let destination = directory.appendingPathComponent("saved.png")
+        let previous = Data("existing destination".utf8)
+        try previous.write(to: destination)
+        try await store.saveOwnedImage(owned.id) { _, _ in nil }
+        try check(Data(contentsOf: destination) == previous && store.entries.contains(owned), "cancel preserves file and card")
+        do {
+            try await store.saveOwnedImage(owned.id) { _, _ in directory.appendingPathComponent("missing/saved.png") }
+            throw CheckFailure.failed("Expected export to report the missing directory")
+        } catch is CocoaError {
+            try check(store.entries.contains(owned), "a failed save keeps the imported card")
+        }
+        try await store.saveOwnedImage(owned.id) { name, ext in
+            try check(name.hasSuffix(".png") && ext == "png", "suggest the imported format")
+            store.clearAll()
+            return destination
+        }
+        try check(Data(contentsOf: destination) == png && store.entries.isEmpty, "approved export retains bytes through Clear")
+        try check(Data(contentsOf: original) == png, "export preserves the referenced original")
+    }
+
+    @MainActor
+    private static func checkPDFRows(store: ShelfStore, original: URL, directory: URL) async throws {
+        let url = directory.appendingPathComponent("pages.pdf")
+        var rect = CGRect(x: 0, y: 0, width: 120, height: 180)
+        let pdf = try require(CGContext(url as CFURL, mediaBox: &rect, nil), "create test PDF")
+        for red in [CGFloat(1), 0] {
+            pdf.beginPDFPage(nil)
+            pdf.setFillColor(red: red, green: 0, blue: 1 - red, alpha: 1)
+            pdf.fill(rect)
+            pdf.endPDFPage()
+        }
+        pdf.closePDF()
+        let originalBytes = try Data(contentsOf: url)
+        store.showDidOccur()
+        _ = await withCheckedContinuation { continuation in
+            store.stageDrop([original, url]) { continuation.resume(returning: $0) }
+        }
+        let doc = try require(store.entries.first(where: { $0.url == url }), "PDF entry")
+        let row = ShelfDragSelection.row(doc.id)
+        try check(row.entries(in: store) == [doc] && store.frontEntry?.url == original, "row drag targets a non-front PDF without selection")
+        store.setVisibleImageRows([doc.id])
+        try await waitForThumbnail(doc.id, in: store)
+        let preview = try require(store.thumbnails[doc.id]?.cgImage(forProposedRect: nil, context: nil, hints: nil), "rendered page")
+        let color = NSBitmapImageRep(cgImage: preview).colorAt(x: 8, y: 8)?.usingColorSpace(.deviceRGB)
+        try check(preview.height == 96 && preview.width == 64 && (color?.redComponent ?? 0) > 0.9, "portrait red first page shown at list resolution")
+        store.select(doc.id)
+        try await waitForThumbnail(doc.id, in: store)
+        try check(store.thumbnails[doc.id]?.size.height == 288, "PDF promotes to front resolution")
+        let originalEntry = try require(store.entries.first(where: { $0.url == original }), "original photo entry")
+        let menu = store.itemMenu(for: doc)
+        store.select(originalEntry.id)
+        try check(menu.items.first?.title == "Pin to Shelf" && menu.item(withTitle: "Copy Image") == nil, "PDF contextual commands")
+        menu.performActionForItem(at: 0)
+        let pinned = try require(store.entries.first(where: { $0.id == doc.id }), "menu target remains")
+        try check(pinned.isKept && store.frontEntry?.isKept == false, "pin acts on clicked item despite selection change")
+        let unpin = store.itemMenu(for: pinned)
+        try check(unpin.items.first?.title == "Unpin from Shelf", "context menu tracks pin state")
+        unpin.performActionForItem(at: 0)
+        try check(store.entries.first(where: { $0.id == doc.id })?.isKept == false, "unpin via native menu")
+        menu.performActionForItem(at: 0)
+        store.select(doc.id)
+        let drag = try require(store.beginOutbound(entryIDs: row.entries(in: store).map(\.id)), "kept row drag")
+        try check(store.externalDragOperations(for: drag.sessionID) == .copy, "kept row is copy-only")
+        store.finishOutbound(sessionID: drag.sessionID, operation: .copy)
+        try check(store.frontEntry?.isKept == true && store.entries.count == 2, "kept PDF survives successful drag")
+        let remove = try require(unpin.items.firstIndex(where: { $0.title == "Remove from Shelf" }), "remove command")
+        store.select(originalEntry.id)
+        unpin.performActionForItem(at: remove)
+        try check(store.entries == [originalEntry], "remove only the clicked row")
+        menu.performActionForItem(at: 0)
+        try check(store.entries == [originalEntry], "stale menu cannot pin a replacement")
+        store.undo()
+        try check(store.entries.first(where: { $0.id == doc.id })?.isKept == true, "menu removal Undo restores pin")
+        store.showFilePreviews = false
+        try check(store.thumbnails.isEmpty, "preview switch drops PDF cache")
+        store.clearAll()
+        store.hideDidOccur()
+        try check(row.entries(in: store).isEmpty && (try Data(contentsOf: url)) == originalBytes, "stale row cannot send another item and PDF unchanged")
+        print("PASS: first-page PDF rendering, row targeting, resolution, keep and file integrity")
     }
 
     @MainActor

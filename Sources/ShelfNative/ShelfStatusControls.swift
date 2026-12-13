@@ -11,7 +11,7 @@ final class ShelfStatusControls: NSView {
     init(target: AnyObject, action: Selector) {
         super.init(frame: .zero)
         let font = NSFont.systemFont(ofSize: 13, weight: .semibold)
-        let leading: CGFloat = 22
+        let leading: CGFloat = 12
         let trailing: CGFloat = 14
         let spacing: CGFloat = 16
         title.font = font

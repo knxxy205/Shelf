@@ -1,6 +1,7 @@
 import Foundation
 import CryptoKit
 import ImageIO
+import ShelfCore
 import UniformTypeIdentifiers
 import Darwin
 
@@ -9,11 +10,22 @@ package final class OwnedArtifact: @unchecked Sendable {
     package let url: URL
     package let digest: String
     package let byteCount: Int64
+    package let imageSize: ShelfImageSize?
     private let owner: OwnedArtifactStore
-    fileprivate init(url: URL, digest: String, byteCount: Int64, owner: OwnedArtifactStore) {
+    fileprivate init(url: URL, digest: String, byteCount: Int64, imageSize: ShelfImageSize? = nil, owner: OwnedArtifactStore) {
+        self.imageSize = imageSize
         self.url = url; self.digest = digest; self.byteCount = byteCount; self.owner = owner
     }
-    deinit { owner.release(url) }
+    // A browser may open the file after AppKit has acknowledged the drop.
+    private let exportLock = NSLock()
+    private var offeredFileURL = false
+    package func exportFileURL() -> URL {
+        exportLock.lock()
+        offeredFileURL = true
+        exportLock.unlock()
+        return url
+    }
+    deinit { owner.release(url, afterExternalRead: offeredFileURL) }
 }
 
 package final class OwnedArtifactStore: @unchecked Sendable {
@@ -149,16 +161,29 @@ package final class OwnedArtifactStore: @unchecked Sendable {
         guard let image = CGImageSourceCreateWithURL(destination as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary),
               CGImageSourceGetCount(image) > 0, let identifier = CGImageSourceGetType(image),
               let type = UTType(identifier as String), type.conforms(to: .image), !type.conforms(to: .svg),
-              let properties = CGImageSourceCopyPropertiesAtIndex(image, 0, nil) as? [CFString: Any],
-              let width = properties[kCGImagePropertyPixelWidth] as? Int,
-              let height = properties[kCGImagePropertyPixelHeight] as? Int,
-              width > 0, height > 0, width <= 16_384, height <= 16_384, width * height <= 40_000_000 else { throw Failure.invalidImage }
+              let imageSize = Self.dimensions(of: image) else { throw Failure.invalidImage }
         let ext = type.preferredFilenameExtension ?? "img"
         let final = destination.appendingPathExtension(ext)
         try FileManager.default.moveItem(at: destination, to: final)
         keep = true
         retain(final)
-        return OwnedArtifact(url: final, digest: hash.finalize().map { String(format: "%02x", $0) }.joined(), byteCount: count, owner: self)
+        return OwnedArtifact(url: final, digest: hash.finalize().map { String(format: "%02x", $0) }.joined(), byteCount: count, imageSize: imageSize, owner: self)
+    }
+
+    private static func dimensions(of image: CGImageSource) -> ShelfImageSize? {
+        guard let properties = CGImageSourceCopyPropertiesAtIndex(image, 0, nil) as? [CFString: Any],
+              let width = properties[kCGImagePropertyPixelWidth] as? Int,
+              let height = properties[kCGImagePropertyPixelHeight] as? Int else { return nil }
+        let rotated = (5...8).contains(properties[kCGImagePropertyOrientation] as? Int ?? 1)
+        return ShelfImageSize(width: rotated ? height : width, height: rotated ? width : height)
+    }
+
+    // Inspect the browser representation without decompressing it or writing a second file on ties.
+    func largerRaster(_ bytes: Data, than remote: OwnedArtifact) -> OwnedArtifact? {
+        guard bytes.count <= Self.imageLimit, let size = remote.imageSize,
+              let source = CGImageSourceCreateWithData(bytes as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
+              let other = Self.dimensions(of: source), other.pixels > size.pixels else { return nil }
+        return try? importData(bytes)
     }
 
     package func webLocation(_ url: URL) throws -> OwnedArtifact {
@@ -173,14 +198,23 @@ package final class OwnedArtifactStore: @unchecked Sendable {
         return OwnedArtifact(url: file, digest: url.absoluteString, byteCount: Int64(bytes.count), owner: self)
     }
 
-    fileprivate func release(_ url: URL) {
+    fileprivate func release(_ url: URL, afterExternalRead: Bool) {
         guard url.deletingLastPathComponent() == root else { return }
         // Deinit often runs on MainActor during Clear/Undo. Keep the lease visible
         // until actual disk cleanup ends, without blocking pointer handling.
+        if afterExternalRead {
+            // Count these bytes against disk capacity, but allow idle updater restarts.
+            cleanupQueue.asyncAfter(deadline: .now() + 600) { [self] in
+                lock.lock(); defer { lock.unlock() }
+                try? FileManager.default.removeItem(at: url)
+            }
+        }
         cleanupQueue.async { [self] in
-            lock.lock()
-            try? FileManager.default.removeItem(at: url)
-            lock.unlock()
+            if !afterExternalRead {
+                lock.lock()
+                try? FileManager.default.removeItem(at: url)
+                lock.unlock()
+            }
             leaseLock.lock(); leases.remove(url); let observer = onLeaseChange; leaseLock.unlock()
             observer?()
         }
